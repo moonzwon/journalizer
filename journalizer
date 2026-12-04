@@ -20,7 +20,7 @@ if [ ! -f journal_model.pkl ]; then
 fi
 
 push=''
-[ -n "$JOURNALIZER_NTFY" ] || [ -f ~/.journalizer_ntfy ] && push='--push'  # only when a topic is set up
+[ -f ~/.journalizer_ntfy ] && push='--push'  # only when a topic is set up
 case "$1" in
     watch) security_logs -f -n 0 | python journal_watch.py watch --notify $push ;;
     retrain) ;;

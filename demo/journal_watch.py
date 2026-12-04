@@ -11,8 +11,8 @@
             | python journal_watch.py watch --model journal_model.pkl
 
     3. Phone push (optional): install the ntfy app and subscribe to a hard-to-guess topic.
-       The topic works like a password. It is read from $JOURNALIZER_NTFY or ~/.journalizer_ntfy
-       (the window, journal_gui.py, makes this file when you turn push on).
+       The topic works like a password. It is read from ~/.journalizer_ntfy, which the window
+       (journal_gui.py) makes when you turn push on.
         ... | python journal_watch.py watch --push
 
     The model file is a pickle: only load model files you made yourself.
@@ -50,12 +50,11 @@ def quiet(func, *args, **kwargs):
 
 
 def load_topic():
-    """ The ntfy topic from $JOURNALIZER_NTFY or ~/.journalizer_ntfy, or None """
-    topic = os.environ.get('JOURNALIZER_NTFY')
-    if not topic and os.path.exists(TOPIC_FILE):
-        with open(TOPIC_FILE) as f:
-            topic = f.read().strip()
-    return topic or None
+    """ The ntfy topic saved in ~/.journalizer_ntfy, or None. One place only, so deleting it turns push off """
+    if not os.path.exists(TOPIC_FILE):
+        return None
+    with open(TOPIC_FILE) as f:
+        return f.read().strip() or None
 
 
 def new_topic():
@@ -207,7 +206,7 @@ def watch(args):
     push_url = None
     if args.push:
         topic = load_topic()
-        assert topic, 'No ntfy topic: turn push on in the window once, or export JOURNALIZER_NTFY=<your-topic>'
+        assert topic, 'No ntfy topic: turn push on in the window once, or save a topic in ~/.journalizer_ntfy'
         push_url = topic_url(topic)
         print('Phone push: on')
     print(flush=True)
@@ -247,7 +246,7 @@ if __name__ == '__main__':
     p.add_argument('--model', default='journal_model.pkl')
     p.add_argument('--quiet', action='store_true', help='print alarms only')
     p.add_argument('--notify', action='store_true', help='also show a desktop notification (notify-send)')
-    p.add_argument('--push', action='store_true', help='also push to the phone via ntfy (topic in $JOURNALIZER_NTFY or ~/.journalizer_ntfy)')
+    p.add_argument('--push', action='store_true', help='also push to the phone via ntfy (topic in ~/.journalizer_ntfy)')
     p.add_argument('--grace', type=int, default=5, help='seconds to wait for late lines after a minute ends')
     args = parser.parse_args()
     try:

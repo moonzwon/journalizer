@@ -147,6 +147,7 @@ class JournalizerApp(object):
         self.listing.pack(fill='both', expand=True, padx=14)
         self.listing.tag_config('alert', foreground=RED, lmargin2=indent)
         self.listing.tag_config('detail', foreground=DIM, lmargin1=indent, lmargin2=indent * 2)
+        self.listing.tag_config('info', foreground=DIM)
         self.listing.tag_config('selected', background=MARK)
 
     # ---------- ON / OFF ----------
@@ -178,7 +179,7 @@ class JournalizerApp(object):
         threading.Thread(target=self.read_lines, args=(self.process,), daemon=True).start()
         self.last_line = time.monotonic()
         self.button.config(text='OFF')
-        self.write('-- ON  {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'detail')
+        self.write('-- ON  {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'info')
         self.poll()
 
     def stop(self):
@@ -188,7 +189,7 @@ class JournalizerApp(object):
         self.watcher.start, self.watcher.events = None, []  # the unfinished minute is not judged
         self.button.config(text='ON')
         self.status.config(text='stopped', fg=DIM)
-        self.write('-- OFF {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'detail')
+        self.write('-- OFF {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'info')
         self.draw_pulse()
 
     def close(self):
@@ -210,7 +211,7 @@ class JournalizerApp(object):
 
     def push_setup(self):
         """ A small window that makes a topic and tells how to subscribe to it in the ntfy app """
-        topic = load_topic() or new_topic()
+        topic = [load_topic() or new_topic()]  # a list so that the buttons below can replace it
         window = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
         window.title('Phone push setup')
         window.transient(self.root)
@@ -218,8 +219,8 @@ class JournalizerApp(object):
                  '2. In the app, tap "+" and type this topic:')
         tk.Label(window, text=steps, bg=BG, fg=TEXT, font=mono_font(11), justify='left').pack(anchor='w')
         entry = tk.Entry(window, font=mono_font(15, 'bold'), fg=GREEN, bg=PANEL, readonlybackground=PANEL,
-                         relief='flat', justify='center', width=len(topic) + 2)
-        entry.insert(0, topic)
+                         relief='flat', justify='center', width=len(topic[0]) + 2)
+        entry.insert(0, topic[0])
         entry.config(state='readonly')
         entry.pack(pady=12, ipady=6)
         tk.Label(window, text='3. Press "Send test". A notification should come to your phone.\n'
@@ -231,13 +232,25 @@ class JournalizerApp(object):
         buttons.pack(pady=(10, 0))
 
         def send_test():
-            push(topic_url(topic), 'journalizer: test', 'Phone push works. Alerts will come here.')
+            push(topic_url(topic[0]), 'journalizer: test', 'Phone push works. Alerts will come here.')
             result.config(text='test sent at {}'.format(time.strftime('%H:%M:%S')), fg=GREEN)
+
+        def renew():
+            """ Replace a topic that others may have seen, e.g. in a screenshot """
+            topic[0] = new_topic()
+            entry.config(state='normal')
+            entry.delete(0, 'end')
+            entry.insert(0, topic[0])
+            entry.config(state='readonly')
+            if self.watcher and self.push_on:
+                self.watcher.push_url = topic_url(topic[0])
+            result.config(text='new topic saved: subscribe to it in the app', fg=GREEN)
 
         def done():
             self.switch.set(self.set_push(True))
             window.destroy()
         FlatButton(buttons, 'Send test', send_test, size=11, bg=BG).pack(side='left', padx=6)
+        FlatButton(buttons, 'New topic', renew, size=11, bg=BG).pack(side='left', padx=6)
         FlatButton(buttons, 'Done', done, size=11, bg=BG).pack(side='left', padx=6)
 
     # ---------- reading logs ----------
