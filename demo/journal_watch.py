@@ -10,6 +10,10 @@
         journalctl -f -n 0 -o short-iso SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 \
             | python journal_watch.py watch --model journal_model.pkl
 
+    3. Phone push (optional): install the ntfy app, subscribe to a hard-to-guess topic, then
+        export JOURNALIZER_NTFY=<your-topic>     # the topic works like a password
+        ... | python journal_watch.py watch --push
+
     The model file is a pickle: only load model files you made yourself.
 '''
 
@@ -23,6 +27,7 @@ import os
 import pickle
 import select
 import subprocess
+import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
 
@@ -62,7 +67,7 @@ def train(args):
 class Watcher(object):
     """ Collect parsed log lines into windows and judge each finished window """
 
-    def __init__(self, saved, quiet_ok=False, notify=False, top=3):
+    def __init__(self, saved, quiet_ok=False, notify=False, push_url=None, top=3):
         self.parser = saved['parser']
         self.extractor = saved['extractor']
         self.model = saved['model']
@@ -70,6 +75,7 @@ class Watcher(object):
         self.seen = set(self.extractor.events)
         self.quiet_ok = quiet_ok
         self.notify = notify
+        self.push_url = push_url
         self.top = top
         self.start, self.events = None, []
 
@@ -108,29 +114,48 @@ class Watcher(object):
             for event in new[:self.top]:
                 print('    new: {}'.format(templates[event]))
             sys.stdout.flush()
-            if self.notify:
+            if self.notify or self.push_url:
                 # An unseen template says more than the most common one (e.g. 'FAILED SU' vs screen lock)
                 event = new[0] if new else Counter(self.events).most_common(1)[0][0]
-                self.send_notification(spe, templates[event])
+                title = 'journalizer: anomaly at {}'.format(self.start.strftime('%H:%M'))
+                body = '{} (SPE {:.0f})'.format(templates[event], spe)
+                if self.notify:
+                    self.send_notification(title, body)
+                if self.push_url:
+                    self.send_push(title, body)
         self.start, self.events = None, []
 
-    def send_notification(self, spe, template):
+    def send_notification(self, title, body):
         # The notification body is read as markup, so '<IP>' would vanish without escaping
-        body = html.escape('{} (SPE {:.0f})'.format(template, spe))
         try:
-            subprocess.run(['notify-send', '-u', 'critical', 'journalizer: anomaly at {}'.format(
-                            self.start.strftime('%H:%M')), body])
+            subprocess.run(['notify-send', '-u', 'critical', title, html.escape(body)])
         except FileNotFoundError:
             print('notify-send not found, desktop notification is off', file=sys.stderr)
             self.notify = False
+
+    def send_push(self, title, body):
+        """ Publish to an ntfy topic with one HTTP POST (the server sends it to the phone) """
+        request = urllib.request.Request(self.push_url, data=body.encode('utf-8'),
+                                         headers={'Title': title, 'Priority': 'high', 'Tags': 'warning'})
+        try:
+            urllib.request.urlopen(request, timeout=5).close()
+        except OSError as error:  # no network etc.: keep watching
+            print('push failed: {}'.format(error), file=sys.stderr)
 
 
 def watch(args):
     with open(args.model, 'rb') as f:
         saved = pickle.load(f)
     print('Model:', saved['trained_on'])
-    print('SPE threshold: {:.1f}\n'.format(saved['model'].threshold), flush=True)
-    watcher = Watcher(saved, quiet_ok=args.quiet, notify=args.notify)
+    print('SPE threshold: {:.1f}'.format(saved['model'].threshold))
+    push_url = None
+    if args.push:
+        topic = os.environ.get('JOURNALIZER_NTFY')
+        assert topic, 'Set the ntfy topic first: export JOURNALIZER_NTFY=<your-topic>'
+        push_url = topic if '://' in topic else 'https://ntfy.sh/' + topic  # a full URL for your own server
+        print('Phone push: on')
+    print(flush=True)
+    watcher = Watcher(saved, quiet_ok=args.quiet, notify=args.notify, push_url=push_url)
 
     # Read the pipe with select() so that a minute is judged even when no new line arrives
     fd = sys.stdin.fileno()
@@ -166,6 +191,10 @@ if __name__ == '__main__':
     p.add_argument('--model', default='journal_model.pkl')
     p.add_argument('--quiet', action='store_true', help='print alarms only')
     p.add_argument('--notify', action='store_true', help='also show a desktop notification (notify-send)')
+    p.add_argument('--push', action='store_true', help='also push to the phone via ntfy (topic in $JOURNALIZER_NTFY)')
     p.add_argument('--grace', type=int, default=5, help='seconds to wait for late lines after a minute ends')
     args = parser.parse_args()
-    train(args) if args.command == 'train' else watch(args)
+    try:
+        train(args) if args.command == 'train' else watch(args)
+    except KeyboardInterrupt:  # Ctrl+C stops the whole pipe; the unfinished minute is not judged
+        print('\nStopped.')
