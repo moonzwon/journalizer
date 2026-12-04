@@ -20,7 +20,7 @@ You leave a server running at home and work somewhere else. If something strange
 
 - **Live watching:** reads the security logs (auth, authpriv) from `journalctl -f` and judges every minute
 - **Automatic grouping:** [Drain3](https://github.com/logpai/Drain3) groups log lines into templates (IP addresses, numbers and sudo commands are masked)
-- **Anomaly detection:** the PCA model of loglizer, with unseen templates counted (oov)
+- **Anomaly detection, two checks:** a template never seen in training raises an alert (new log), and the PCA model of loglizer raises one when the counts of known templates differ from normal (unusual counts). Each alert shows its reason
 - **Alerts:** window and terminal, desktop notification (`notify-send`), phone push ([ntfy](https://ntfy.sh))
 - **Window (GUI):** ON/OFF, a pulse line that beats every minute, click a beat to highlight its logs, ←/→ to look back, check now
 - **Record:** every alert is appended to `~/.journalizer_alerts.log`, so you can see what happened while you were away
@@ -49,7 +49,10 @@ conda activate journalizer
 ./journalizer            # open the window
 ./journalizer watch      # watch in the terminal (with desktop and phone alerts)
 ./journalizer retrain    # learn the normal logs again (e.g. after a system update causes false alarms)
+./journalizer retrain all  # learn again, including the minutes that were alerts
 ```
+
+`retrain` leaves out the minutes that were alerts (`~/.journalizer_alerts.log`). If an attack is learned as normal, the same attack looks normal next time. When the alerts were your own actions, use `retrain all`.
 
 **In the window**
 
@@ -72,14 +75,18 @@ Colors: red = security alert, green = normal, orange = your own actions (push on
 
 [Watch, all the time]
 1 journalctl -f --pipe--> 2 split time, program, message --> 3 Drain3 template ID
---> 4 count each template per minute --> 5 vector (tf-idf, minus the mean, oov for unseen templates)
---> 6 PCA: size of the part the normal pattern cannot explain (SPE) --> 7 alert if above the threshold
+--> 4 count each template per minute
+--> 5a alert if a template never seen in training appears (new log)
+--> 5b vector of the known templates (smoothed tf-idf, minus the mean)
+    --> 6 PCA: size of the part the normal pattern cannot explain (SPE) --> 7 alert if above the threshold (unusual counts)
 --> 8 window and terminal / notify-send / ntfy / record file
 ```
 
-Example: a wrong `su` password produces a template that never appeared before, `su: FAILED SU (to root) seed on <*>`. The SPE of that minute is 2,449, far above the threshold of 10.3, so it is reported as an alert.
+Example: three wrong `su` passwords produce `su: FAILED SU (to root) seed on <*>`, a template never seen in training (new log), and more of the known `pam_unix(su-l:auth): authentication failure` lines. The SPE of that minute is 194, 12 times the threshold of 16.1, so both reasons are shown (model trained on the logs before November 1).
 
-From the original loglizer, journalizer uses part of step 5 and steps 6 and 7. Steps 1-4, step 8 and the use of oov were built or changed here.
+**Why two checks:** at first, unseen templates went into PCA through the oov option of the original. But the oov column is always 0 in training, so its idf becomes `ln(N / 1e-8)`, about 25, and a single unseen template added about 600 to the SPE (the same for 50 of them). The SPE did not tell how unusual a minute was. Now unseen templates are checked by a rule and count changes by PCA. Also, a template found in every minute gets a plain idf of 0 and stays invisible even when it grows 100 times, so the idf is smoothed to `ln((N+1)/(df+1)) + 1`.
+
+From the original loglizer, journalizer uses steps 6 and 7 (PCA and its threshold). The other steps were built here.
 
 ## Changes from loglizer
 
@@ -87,12 +94,13 @@ From the original loglizer, journalizer uses part of step 5 and steps 6 and 7. S
 |---|---|---|
 | `requirements.txt` | changed | Deprecated package name `sklearn` → `scikit-learn`, added `scipy` and `drain3` |
 | `demo/PCA_demo.py` and 2 more | changed | Fixed demos that failed in the original ([run record](docs/baseline.md)) |
-| `loglizer/journal.py` | new | Read raw Linux logs, group them with Drain3, count them per minute |
+| `loglizer/journal.py` | new | Read raw Linux logs, group them with Drain3, count them per minute, make PCA vectors and find unseen templates (`TemplateCounter`) |
 | `demo/journal_demo.py` | new | Judge one log file with PCA and Isolation Forest |
 | `demo/journal_evaluate.py` | new | Score the 1-minute judgments against a labels CSV |
 | `demo/journal_watch.py` | new | Train and save a model, watch live logs, alerts, alert record |
 | `demo/journal_gui.py` | new | Window (GUI) |
 | `journalizer` | new | One-command launcher |
+| `tests/test_journal.py` | new | Unit tests: line parsing, minute boundaries, new-log alerts, nan threshold guard (`python -m unittest discover tests`) |
 | `scripts/inject_anomalies.sh` | new | Create anomalies on your own test VM and write their times to a labels CSV |
 | `scripts/download_loghub_sample.sh` | new | Download public Linux and OpenSSH log samples |
 
@@ -105,29 +113,43 @@ Trained on the logs before November 1 and scored the 157 minutes after it. The l
 
 | Setting | Events caught | False alarms | F1 |
 |---|---|---|---|
-| Original style (trained on the scored period, oov off) | 3 / 7 | 2 | 0.43 |
-| Trained on the past + oov | 7 / 7 | 22 | 0.45 |
-| + masking sudo commands (final) | **7 / 7** | **9** | **0.62** |
-| Isolation Forest (all settings) | 0 / 7 | 0-5 | 0 |
-| Reference: simple rule "alert on any unseen template" | 7 / 7 | 2 | 0.84 |
+| Original style (trained on the scored period, oov off) | 3 / 7 | 3 | 0.40 |
+| Trained on the past, oov off | 5 / 7 | 8 | 0.45 |
+| Trained on the past, PCA + oov (previous version) | 7 / 7 | 9 | 0.62 |
+| Isolation Forest (all settings) | 0 / 7 | 1-5 | 0 |
+| journalizer: new-log rule only | 7 / 7 | 2 | 0.84 |
+| journalizer: count PCA only | 5 / 7 | 10 | 0.42 |
+| **journalizer: rule or PCA (current)** | **7 / 7** | **11** | **0.57** |
 
-- **The original default drops unseen templates.** With oov off, a template never seen in training (e.g. the account creation log) is silently ignored. With oov on, all 7 events are caught.
-- **Why the false alarms happened:** Drain3 puts lines with a different number of words into different templates. Normal sudo use became a new template for every command length and looked like an unseen log. Masking the command reduced the false alarms from 22 to 9.
-- **Why Isolation Forest catches nothing:** its trees only split up to the largest value seen in training. The score stayed the same (0.148) when the log count was multiplied by 10 or 100. PCA, which measures squared distance, fits anomalies where some logs suddenly increase.
-- **An honest comparison:** in this test every anomaly produced a template never seen before, so the simple rule did better. When the same attack happens again its logs are no longer new, and then the count-based PCA is needed.
+**When the same attack comes again:** trained including experiment 1 of Dec 3 (brute force, wrong passwords, account creation), then judged the 4 events of experiment 2, which repeated the same attacks.
 
-**Live test (Dec 4, VM):** with journalizer watching, 4 kinds of anomalies were created (brute force, login after failures, account creation, su failures). Each was reported about 5 seconds after its minute ended, and the phone push arrived. The normal minutes in between were all judged ok.
+| Setting | Events caught | False alarms |
+|---|---|---|
+| PCA + oov (previous version) | 3 / 4 (missed the brute force) | 0 |
+| journalizer: new-log rule only | 1 / 4 | 0 |
+| journalizer: count PCA only | 4 / 4 | 0 |
+| **journalizer: rule or PCA (current)** | **4 / 4** | 0 |
+| current, trained without the alert minutes (`retrain` default) | 4 / 4 | 0 |
+
+- **The original default drops unseen templates.** With oov off, a template never seen in training (e.g. the account creation log) is silently ignored.
+- **Why both checks:** in the first test alone, the new-log rule is the best (F1 0.84). But once an attack is in the training data, its logs are no longer new: the rule catches only 1 event and the count-based PCA catches all 4. The cost is more false alarms in the first test, from 2 to 11.
+- **The idf smoothing was not chosen by test score.** It fixes a structural problem: logs found in every minute were invisible. Its effect: 2 more false alarms in the first test, and the repeated brute force caught in the second.
+- **Fewer false alarms:** Drain3 puts lines with a different number of words into different templates, so normal sudo use became a new template for every command length. Masking the command reduced the false alarms from 22 to 9 (previous version). This was decided after seeing the test period, so the numbers above may be better than in real use.
+- **Why Isolation Forest catches nothing:** two reasons. Its trees only split up to the largest value seen in training, so the score stayed the same (0.148) when the log count was multiplied by 10 or 100. And the oov column is always 0 in training, so no tree can split on it.
+
+**Live test (Dec 4, VM, previous version):** with journalizer watching, 4 kinds of anomalies were created (brute force, login after failures, account creation, su failures). Each was reported about 5 seconds after its minute ended, and the phone push arrived. The minutes with logs in between were all judged ok (a minute without logs is not judged).
 
 To score your own logs, prepare a log file and a labels CSV (`start,end,type,source,note`):
 
 ```bash
 journalctl -o short-iso SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 > my_auth.log
-cd demo && python journal_evaluate.py ../my_auth.log labels.csv --split 2026-11-01
+cd demo && python journal_evaluate.py ../my_auth.log labels.csv --split 2026-11-01   # --exclude-labeled: leave labeled minutes out of training
 ```
 
 ## Limitations
 
-- Tested with one VM, one user and 11 labeled events. A server open to the internet (with constant ssh attempts from bots) was not tested.
+- Tested with one VM, one user and 11 labeled events. Only 9 of the 157 scored minutes are anomalies, so one false alarm changes the F1 a lot. The logs and labels are personal records and are not in this repository.
+- A server open to the internet (with constant ssh attempts from bots) was not tested. There, failed logins are always frequent and the learned "normal" is different, so it needs its own test.
 - A single login with a stolen password, or a slow attack with one try per minute, looks like normal use and can be missed.
 - New log messages after a system update can cause false alarms (`./journalizer retrain`).
 - Linux only. macOS and Windows use different log systems.
