@@ -97,6 +97,7 @@ class JournalizerApp(object):
         self.offset = 0  # how many beats the pulse line is scrolled back (0 = the newest)
         self.notify = shutil.which('notify-send') is not None
         self.push_on = load_topic() is not None
+        self.dialog = None  # the open push window, so that a second click does not open another
 
         root.title('Journalizer')
         root.configure(bg=BG)
@@ -135,7 +136,7 @@ class JournalizerApp(object):
         push_label.pack(side='right')
         push_label.bind('<Button-1>', lambda event: self.push_setup())
         FlatButton(header, 'check now', self.check_now, size=10).pack(side='right', padx=(0, 16))
-        self.status = tk.Label(header, text='', bg=BG, fg=DIM, font=mono_font(11), anchor='w')
+        self.status = tk.Label(header, text='', bg=BG, fg=DIM, font=mono_font(11), anchor='w', justify='left')
         self.status.pack(side='left', fill='x', expand=True, padx=12)
 
         self.pulse = tk.Canvas(self.root, height=96, bg=BG, highlightthickness=1, highlightbackground=PANEL)
@@ -228,6 +229,17 @@ class JournalizerApp(object):
         self.root.destroy()
 
     # ---------- phone push ----------
+    def open_dialog(self, title):
+        """ A small window over the main one, or None when one is already open (it is raised instead).
+        No grab_set(): on Linux it fails while the window is not shown yet and leaves an empty window """
+        if self.dialog is not None and self.dialog.winfo_exists():
+            self.dialog.lift()
+            return None
+        self.dialog = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
+        self.dialog.title(title)
+        self.dialog.transient(self.root)
+        return self.dialog
+
     def set_push(self, on):
         """ Called by the switch. Turning on first asks about the topic (or sets one up), so the switch stays
         off until a choice is made """
@@ -241,10 +253,9 @@ class JournalizerApp(object):
 
     def ask_topic(self):
         """ Keep the saved topic, or make a new one (e.g. when the phone lost it or others saw it) """
-        window = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
-        window.title('Phone push')
-        window.transient(self.root)
-        window.grab_set()
+        window = self.open_dialog('Phone push')
+        if window is None:
+            return
         tk.Label(window, text='Keep receiving alerts on the current ntfy topic?', bg=BG, fg=TEXT,
                  font=mono_font(12)).pack(pady=(0, 14))
         buttons = tk.Frame(window, bg=BG)
@@ -274,10 +285,10 @@ class JournalizerApp(object):
 
     def push_setup(self):
         """ A small window that makes a topic and tells how to subscribe to it in the ntfy app """
+        window = self.open_dialog('Phone push setup')
+        if window is None:
+            return
         topic = [load_topic() or new_topic()]  # a list so that the buttons below can replace it
-        window = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
-        window.title('Phone push setup')
-        window.transient(self.root)
         steps = ('1. Install the "ntfy" app on your phone (App Store / Google Play).\n'
                  '2. In the app, tap "+" and type this topic:')
         tk.Label(window, text=steps, bg=BG, fg=TEXT, font=mono_font(11), justify='left').pack(anchor='w')
@@ -369,7 +380,8 @@ class JournalizerApp(object):
             self.watcher.judge()
 
     def show_live(self):
-        """ Show that the watcher is alive: a blinking LIVE mark, a countdown to the next check, a beating dot """
+        """ Show that the watcher is alive: a blinking LIVE mark, a countdown to the next check and the number
+        of logs collected in this minute so far (two lines, so a narrow window does not cut it), a beating dot """
         blink = int(time.monotonic() * 2) % 2 == 0
         now = datetime.now()
         check = now.replace(second=0, microsecond=0) + timedelta(seconds=GRACE)
@@ -377,7 +389,7 @@ class JournalizerApp(object):
             check += timedelta(minutes=1)
         logs = len(self.watcher.events) if self.watcher.start else 0
         state = 'next check {:>2}s | {} logs'.format(int((check - now).total_seconds()), logs)
-        self.status.config(text='{} LIVE   {}'.format('●' if blink else '○', state), fg=GREEN)
+        self.status.config(text='{} LIVE\n{}'.format('●' if blink else '○', state), fg=GREEN)
         self.pulse.delete('live')
         if self.process:
             x, base = self.pulse.winfo_width() - 10, self.pulse.winfo_height() * 0.62
