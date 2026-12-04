@@ -11,7 +11,13 @@
 
     'events' counts labeled events with at least one alarmed window.
 
+    The last rows score journalizer itself (journal_watch.py), trained on the past:
+        new-template rule : alarm when a template never seen in training appears
+        PCA               : PCA on the counts of known templates (journal.TemplateCounter)
+        rule OR PCA       : what journalizer reports
+
     Usage: python journal_evaluate.py my_vm_auth.log labels.csv [--split 2026-11-01] [--c-alpha 3.2905]
+                                      [--exclude-labeled]
 '''
 
 import sys
@@ -70,6 +76,8 @@ if __name__ == '__main__':
     parser.add_argument('--split', default='2026-11-01')
     parser.add_argument('--window', type=int, default=60)
     parser.add_argument('--c-alpha', type=float, default=3.2905, help='PCA threshold level (higher = fewer alarms)')
+    parser.add_argument('--exclude-labeled', action='store_true',
+                        help='leave labeled windows out of the past training data (like retrain --skip-alerts)')
     args = parser.parse_args()
 
     x_data, window_df, _ = journal.load_journal(args.log_file, window_size=args.window)
@@ -77,13 +85,22 @@ if __name__ == '__main__':
     y_all, hit_all = label_windows(window_df, labels)
 
     test = (window_df['StartTime'] >= pd.Timestamp(args.split)).values
-    train = ~test
+    train = ~test & ((y_all == 0) if args.exclude_labeled else True)
     y_test, hit_test = y_all[test], hit_all[test]
-    print('Train (before {}): {} windows, {} labeled'.format(args.split, train.sum(), y_all[train].sum()))
+    print('Train (before {}): {} windows, {} labeled{}'.format(args.split, train.sum(), y_all[train].sum(),
+          ' (labeled windows left out)' if args.exclude_labeled else ''))
     print('Test  (from   {}): {} windows, {} labeled\n'.format(args.split, test.sum(), y_test.sum()))
 
     num_events = len(set(hit_test[hit_test >= 0]))
     rows, caught = [], {}
+
+    def add_row(mode, feat_name, model_name, y_pred):
+        tp, fp, fn, p, r, f1 = score(y_test, y_pred)
+        hits = set(hit_test[(y_pred == 1) & (hit_test >= 0)])
+        rows.append([mode, feat_name, model_name, int(y_pred.sum()), tp, fp, fn, p, r, f1,
+                     '{}/{}'.format(len(hits), num_events)])
+        caught[(mode, feat_name, model_name)] = hits
+
     for mode in ['same', 'past']:
         fit_idx = test if mode == 'same' else train
         for feat_name, feat_args in FEATURES.items():
@@ -93,12 +110,17 @@ if __name__ == '__main__':
             for model_name, make_model in MODELS.items():
                 model = make_model(args)
                 quiet(model.fit, x_fit)
-                y_pred = np.asarray(quiet(model.predict, x_test)).astype(int)
-                tp, fp, fn, p, r, f1 = score(y_test, y_pred)
-                hits = set(hit_test[(y_pred == 1) & (hit_test >= 0)])
-                rows.append([mode, feat_name, model_name, int(y_pred.sum()), tp, fp, fn, p, r, f1,
-                             '{}/{}'.format(len(hits), num_events)])
-                caught[(mode, feat_name, model_name)] = hits
+                add_row(mode, feat_name, model_name, np.asarray(quiet(model.predict, x_test)).astype(int))
+
+    # journalizer: a new-template rule plus PCA on the counts of known templates
+    counter = journal.TemplateCounter()
+    model = PCA(c_alpha=args.c_alpha)
+    quiet(model.fit, counter.fit_transform(x_data[train]))
+    residual = np.dot(counter.transform(x_data[test]), model.proj_C)  # proj_C is symmetric
+    by_count = np.sum(residual ** 2, axis=1) > model.threshold
+    by_new = np.array([bool(counter.new_templates(seq)) for seq in x_data[test]])
+    for model_name, y_pred in [('new-template rule', by_new), ('PCA', by_count), ('rule OR PCA', by_new | by_count)]:
+        add_row('past', 'journalizer', model_name, y_pred.astype(int))
 
     result = pd.DataFrame(rows, columns=['train', 'features', 'model', 'alarms', 'TP', 'FP', 'FN',
                                          'precision', 'recall', 'F1', 'events'])
