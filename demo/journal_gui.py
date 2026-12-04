@@ -26,14 +26,15 @@ import tkinter as tk
 from datetime import datetime, timedelta
 from tkinter import font as tkfont
 
-from journal_watch import Watcher, load_topic, new_topic, topic_url, push
+from journal_watch import Watcher, load_topic, new_topic, topic_url, push, record
 
 JOURNALCTL = ['journalctl', '-f', '-n', '0', '-o', 'short-iso', 'SYSLOG_FACILITY=4', 'SYSLOG_FACILITY=10']
 BG, PANEL, DIM, GREEN, TEXT, RED, MARK = '#050805', '#0c1a10', '#2f7a45', '#39ff6a', '#b8ffcc', '#ff4b4b', '#1f4a2c'
 ORANGE = '#ffa733'  # our own actions (push settings): not security events
 GRACE = 5         # seconds to wait for late lines after a minute ends
-BEATS = 40        # beats shown on the pulse line (one per minute, plus push events)
-MAX_LINES = 1000  # lines kept in the minute list
+BEATS = 40         # beats shown on the pulse line at once (one per minute, plus push events)
+HISTORY = 20000    # beats kept for scrolling back with the arrow keys (about two weeks)
+MAX_LINES = 20000  # lines kept in the minute list; alerts are also saved in ~/.journalizer_alerts.log
 
 
 def mono_font(size, weight='normal'):
@@ -93,6 +94,7 @@ class JournalizerApp(object):
         self.watcher, self.process, self.lines = None, None, queue.Queue()
         self.last_line, self.beats, self.selected, self.count = 0.0, [], None, 0
         self.tick_minute, self.last_judged = None, None  # for the flat beats of minutes without logs
+        self.offset = 0  # how many beats the pulse line is scrolled back (0 = the newest)
         self.notify = shutil.which('notify-send') is not None
         self.push_on = load_topic() is not None
 
@@ -139,15 +141,35 @@ class JournalizerApp(object):
         self.pulse = tk.Canvas(self.root, height=96, bg=BG, highlightthickness=1, highlightbackground=PANEL)
         self.pulse.pack(fill='x', padx=14, pady=8)
         self.pulse.bind('<Configure>', lambda event: self.draw_pulse())
+        # One click handler for the whole pulse line. Binding each beat would leak memory: tkinter keeps every
+        # bound function even after its item is deleted, and the line is redrawn every minute
+        self.pulse.bind('<Button-1>', self.click_pulse)
+        self.slots = []  # (left x, right x, beat) of the clickable beats on the screen
+        # Scroll the pulse line back in time: arrow keys (Shift = 10 beats), Home / End, or the mouse wheel on it
+        self.root.bind('<Left>', lambda event: self.scroll(1))
+        self.root.bind('<Right>', lambda event: self.scroll(-1))
+        self.root.bind('<Shift-Left>', lambda event: self.scroll(10))
+        self.root.bind('<Shift-Right>', lambda event: self.scroll(-10))
+        self.root.bind('<Home>', lambda event: self.scroll(len(self.beats)))
+        self.root.bind('<End>', lambda event: self.scroll(-len(self.beats)))
+        self.pulse.bind('<MouseWheel>', lambda event: self.scroll(1 if event.delta > 0 else -1))
+        self.pulse.bind('<Button-4>', lambda event: self.scroll(1))   # the wheel on Linux
+        self.pulse.bind('<Button-5>', lambda event: self.scroll(-1))
 
         # Pack the alert bar before the list, otherwise the expanding list takes all the space
         self.alert_bar = tk.Label(self.root, text='no alerts', anchor='w', bg=PANEL, fg=DIM,
                                   font=mono_font(12, 'bold'), padx=12, pady=8)
         self.alert_bar.pack(fill='x', side='bottom')
         indent = tkfont.Font(font=mono_font(11)).measure(' ' * 12)
-        self.listing = tk.Text(self.root, bg=BG, fg=TEXT, font=mono_font(11), bd=0, highlightthickness=0,
-                               wrap='word', state='disabled', cursor='arrow')
-        self.listing.pack(fill='both', expand=True, padx=14)
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill='both', expand=True, padx=(14, 4))
+        scrollbar = tk.Scrollbar(body, bg=PANEL, troughcolor=BG, activebackground=DIM, bd=0, width=10,
+                                 highlightthickness=0, relief='flat')
+        scrollbar.pack(side='right', fill='y')
+        self.listing = tk.Text(body, bg=BG, fg=TEXT, font=mono_font(11), bd=0, highlightthickness=0,
+                               wrap='word', state='disabled', cursor='arrow', yscrollcommand=scrollbar.set)
+        self.listing.pack(side='left', fill='both', expand=True)
+        scrollbar.config(command=self.listing.yview)
         self.listing.tag_config('alert', foreground=RED, lmargin2=indent)
         self.listing.tag_config('detail', foreground=DIM, lmargin1=indent, lmargin2=indent * 2)
         self.listing.tag_config('info', foreground=DIM)
@@ -203,10 +225,41 @@ class JournalizerApp(object):
 
     # ---------- phone push ----------
     def set_push(self, on):
-        """ Called by the switch. Turning on without a topic opens the setup window first """
-        if on and load_topic() is None:
+        """ Called by the switch. Turning on first asks about the topic (or sets one up), so the switch stays
+        off until a choice is made """
+        if not on:
+            return self.apply_push(False)
+        if load_topic() is None:
             self.push_setup()
-            return False
+        else:
+            self.ask_topic()
+        return False
+
+    def ask_topic(self):
+        """ Keep the saved topic, or make a new one (e.g. when the phone lost it or others saw it) """
+        window = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
+        window.title('Phone push')
+        window.transient(self.root)
+        window.grab_set()
+        tk.Label(window, text='Keep receiving alerts on the current ntfy topic?', bg=BG, fg=TEXT,
+                 font=mono_font(12)).pack(pady=(0, 14))
+        buttons = tk.Frame(window, bg=BG)
+        buttons.pack()
+
+        def keep():
+            window.destroy()
+            self.switch.set(self.apply_push(True))
+
+        def renew():
+            window.destroy()
+            new_topic()
+            self.log_event('new topic saved')  # the topic itself is not written: it is a secret
+            self.push_setup()
+        FlatButton(buttons, 'Yes, keep', keep, size=11, bg=BG).pack(side='left', padx=6)
+        FlatButton(buttons, 'No, new topic', renew, size=11, bg=BG).pack(side='left', padx=6)
+
+    def apply_push(self, on):
+        """ Really turn push on or off (the topic is already chosen) and log it in orange """
         if on != self.push_on:
             self.log_event('push on' if on else 'push off')
         self.push_on = on
@@ -255,7 +308,7 @@ class JournalizerApp(object):
             self.log_event('new topic saved')  # the topic itself is not written: it is a secret
 
         def done():
-            self.switch.set(self.set_push(True))
+            self.switch.set(self.apply_push(True))
             window.destroy()
         FlatButton(buttons, 'Send test', send_test, size=11, bg=BG).pack(side='left', padx=6)
         FlatButton(buttons, 'New topic', renew, size=11, bg=BG).pack(side='left', padx=6)
@@ -319,7 +372,7 @@ class JournalizerApp(object):
         if check <= now:
             check += timedelta(minutes=1)
         logs = len(self.watcher.events) if self.watcher.start else 0
-        state = 'next check in {:>2}s  |  this minute: {} logs'.format(int((check - now).total_seconds()), logs)
+        state = 'next check {:>2}s | {} logs'.format(int((check - now).total_seconds()), logs)
         self.status.config(text='{} LIVE   {}'.format('●' if blink else '○', state), fg=GREEN)
         self.pulse.delete('live')
         if self.process:
@@ -349,6 +402,7 @@ class JournalizerApp(object):
         """ Push settings are our own actions, not security events: shown in orange """
         if self.watcher is not None:
             self.add_beat({'kind': 'event'}, [('{}  PUSH   {}\n'.format(time.strftime('%m-%d %H:%M'), text), 'event')])
+            record('{} {}  PUSH   {}'.format(time.strftime('%Y-%m-%d %H:%M'), time.strftime('%Z'), text))
 
     def add_beat(self, beat, lines):
         """ Write the lines of one beat between two marks (to find them on click) and draw it on the pulse """
@@ -362,19 +416,32 @@ class JournalizerApp(object):
             self.listing.mark_set(beat['end_mark'], 'end-1c')
             self.listing.mark_gravity(beat['end_mark'], 'left')
         self.beats.append(beat)
-        if len(self.beats) > BEATS:  # the oldest beat leaves the pulse line
+        if self.offset:  # looking at the past: keep the same beats on the screen
+            self.offset += 1
+        if len(self.beats) > HISTORY:  # the oldest beat is forgotten
             old = self.beats.pop(0)
             if 'mark' in old:
                 self.listing.mark_unset(old['mark'], old['end_mark'])
         self.draw_pulse()
 
     def write(self, text, tag=None):
+        """ Add text to the list. Follow the end only when it is already shown, so reading old lines is not
+        interrupted by new ones """
+        at_end = self.listing.yview()[1] >= 0.999
         self.listing.config(state='normal')
         self.listing.insert('end', text, tag)
         if int(self.listing.index('end-1c').split('.')[0]) > MAX_LINES:
             self.listing.delete('1.0', '2.0')
-        self.listing.see('end')
+        if at_end:
+            self.listing.see('end')
         self.listing.config(state='disabled')
+
+    def scroll(self, beats):
+        """ Move the pulse line back (positive) or forward (negative) in time """
+        if self.watcher is None:
+            return
+        self.offset = max(0, min(self.offset + beats, len(self.beats) - 1))
+        self.draw_pulse()
 
     def select(self, beat):
         """ Clicked beat: highlight its lines in the list. Clicking it again removes the highlight """
@@ -395,14 +462,21 @@ class JournalizerApp(object):
         width, height = canvas.winfo_width(), canvas.winfo_height()
         base = height * 0.62
         step = (width - 24) / float(BEATS)
-        left = width - 24 - step * len(self.beats)
-        clickable = [(i, beat) for i, beat in enumerate(self.beats) if beat['kind'] != 'empty']
-        # Filled slots first (an empty rectangle is not clickable inside), then the lines on top
-        for i, beat in clickable:
-            x = left + step * i
-            slot = canvas.create_rectangle(x, 0, x + step, height, outline='', tags='beat',
-                                           fill=MARK if beat is self.selected else BG)
-            canvas.tag_bind(slot, '<Button-1>', lambda event, b=beat: self.select(b))
+        end = len(self.beats) - self.offset
+        shown = self.beats[max(0, end - BEATS):end]
+        left = width - 24 - step * len(shown)
+        clickable = [(i, beat) for i, beat in enumerate(shown) if beat['kind'] != 'empty']
+        if self.offset:
+            canvas.create_text(8, 6, anchor='nw', fill=ORANGE, font=mono_font(10), tags='beat',
+                               text='<- {} beats back   (Right / End: back to now)'.format(self.offset))
+        elif len(self.beats) > BEATS:
+            canvas.create_text(8, 6, anchor='nw', fill=DIM, font=mono_font(10), tags='beat',
+                               text='<- Left key: older beats')
+        self.slots = [(left + step * i, left + step * (i + 1), beat) for i, beat in clickable]
+        if self.selected is not None:
+            for x0, x1, beat in self.slots:
+                if beat is self.selected:
+                    canvas.create_rectangle(x0, 2, x1, height - 2, outline='', fill=MARK, tags='beat')
         canvas.create_line(0, base, width, base, fill=DIM, width=2, tags='beat')
         for i, beat in clickable:
             x = left + step * i
@@ -412,12 +486,17 @@ class JournalizerApp(object):
                 level = math.log10(1 + beat['spe'] / beat['threshold']) / 3.0  # 1000 x threshold = full height
                 color = RED if beat['kind'] == 'alarm' else GREEN
             peak = base - max(0.08, min(level, 1.0)) * height * 0.55
-            line = canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55,
-                                      peak, x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,
-                                      fill=color, width=2, joinstyle='miter', tags='beat')
-            canvas.tag_bind(line, '<Button-1>', lambda event, b=beat: self.select(b))
+            canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55,
+                               peak, x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,
+                               fill=color, width=2, joinstyle='miter', tags='beat')
         canvas.config(cursor='hand2' if clickable else '')
         canvas.tag_raise('live')
+
+    def click_pulse(self, event):
+        for x0, x1, beat in self.slots:
+            if x0 <= event.x < x1:
+                self.select(beat)
+                return
 
 
 if __name__ == '__main__':
