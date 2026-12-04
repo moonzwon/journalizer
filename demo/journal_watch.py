@@ -10,6 +10,8 @@
         journalctl -f -n 0 -o short-iso SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 \
             | python journal_watch.py watch --model journal_model.pkl
 
+    Every alert is also added to ~/.journalizer_alerts.log, so you can check what happened while away.
+
     3. Phone push (optional): install the ntfy app and subscribe to a hard-to-guess topic.
        The topic works like a password. It is read from ~/.journalizer_ntfy, which the window
        (journal_gui.py) makes when you turn push on.
@@ -41,6 +43,7 @@ from loglizer import journal, preprocessing
 
 
 TOPIC_FILE = os.path.expanduser('~/.journalizer_ntfy')
+RECORD_FILE = os.path.expanduser('~/.journalizer_alerts.log')  # alerts kept across restarts
 
 
 def quiet(func, *args, **kwargs):
@@ -65,6 +68,13 @@ def new_topic():
         f.write(topic + '\n')
     os.chmod(TOPIC_FILE, 0o600)  # also when the file was already there
     return topic
+
+
+def record(line):
+    """ Append one line to ~/.journalizer_alerts.log (mode 600: it holds parts of your security logs) """
+    fd = os.open(RECORD_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, 'a') as f:
+        f.write(line + '\n')
 
 
 def topic_url(topic):
@@ -168,9 +178,11 @@ class Watcher(object):
         self.on_result(result)
         if result['alarm']:
             # Log times are in the server's time zone, which can differ from the phone's
-            title = 'journalizer: anomaly at {} {}'.format(result['start'].strftime('%H:%M'),
-                                                           datetime.now().astimezone().tzname())
+            zone = datetime.now().astimezone().tzname()
+            title = 'journalizer: anomaly at {} {}'.format(result['start'].strftime('%H:%M'), zone)
             body = '{} (SPE {:.0f})'.format(result['headline'], spe)
+            record('{} {}  ALERT  {:>4} logs  SPE {:>9.1f}  {}'.format(result['start'].strftime('%Y-%m-%d %H:%M'),
+                   zone, result['num_logs'], spe, result['headline']))
             if self.notify:
                 self.send_notification(title, body)
             if self.push_url:
