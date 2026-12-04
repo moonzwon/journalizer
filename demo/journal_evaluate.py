@@ -9,7 +9,9 @@
         same : fit and predict on the test windows (like the original demos)
         past : fit on the windows before --split, predict the test windows
 
-    Usage: python journal_evaluate.py my_vm_auth.log labels.csv [--split 2026-11-01]
+    'events' counts labeled events with at least one alarmed window.
+
+    Usage: python journal_evaluate.py my_vm_auth.log labels.csv [--split 2026-11-01] [--c-alpha 3.2905]
 '''
 
 import sys
@@ -29,8 +31,8 @@ FEATURES = {
     'count+oov':  dict(oov=True),
 }
 MODELS = {
-    'PCA': lambda: PCA(),
-    'IsolationForest': lambda: IsolationForest(contamination=0.03, random_state=0),
+    'PCA': lambda args: PCA(c_alpha=args.c_alpha),
+    'IsolationForest': lambda args: IsolationForest(contamination=0.03, random_state=0),
 }
 
 
@@ -67,6 +69,7 @@ if __name__ == '__main__':
     parser.add_argument('label_file')
     parser.add_argument('--split', default='2026-11-01')
     parser.add_argument('--window', type=int, default=60)
+    parser.add_argument('--c-alpha', type=float, default=3.2905, help='PCA threshold level (higher = fewer alarms)')
     args = parser.parse_args()
 
     x_data, window_df, _ = journal.load_journal(args.log_file, window_size=args.window)
@@ -79,6 +82,7 @@ if __name__ == '__main__':
     print('Train (before {}): {} windows, {} labeled'.format(args.split, train.sum(), y_all[train].sum()))
     print('Test  (from   {}): {} windows, {} labeled\n'.format(args.split, test.sum(), y_test.sum()))
 
+    num_events = len(set(hit_test[hit_test >= 0]))
     rows, caught = [], {}
     for mode in ['same', 'past']:
         fit_idx = test if mode == 'same' else train
@@ -87,15 +91,17 @@ if __name__ == '__main__':
             x_fit = quiet(extractor.fit_transform, x_data[fit_idx], **feat_args)
             x_test = quiet(extractor.transform, x_data[test])
             for model_name, make_model in MODELS.items():
-                model = make_model()
+                model = make_model(args)
                 quiet(model.fit, x_fit)
                 y_pred = np.asarray(quiet(model.predict, x_test)).astype(int)
                 tp, fp, fn, p, r, f1 = score(y_test, y_pred)
-                rows.append([mode, feat_name, model_name, int(y_pred.sum()), tp, fp, fn, p, r, f1])
-                caught[(mode, feat_name, model_name)] = set(hit_test[(y_pred == 1) & (hit_test >= 0)])
+                hits = set(hit_test[(y_pred == 1) & (hit_test >= 0)])
+                rows.append([mode, feat_name, model_name, int(y_pred.sum()), tp, fp, fn, p, r, f1,
+                             '{}/{}'.format(len(hits), num_events)])
+                caught[(mode, feat_name, model_name)] = hits
 
     result = pd.DataFrame(rows, columns=['train', 'features', 'model', 'alarms', 'TP', 'FP', 'FN',
-                                         'precision', 'recall', 'F1'])
+                                         'precision', 'recall', 'F1', 'events'])
     print(result.to_string(index=False, float_format='{:.3f}'.format))
 
     print('\n====== Which labeled events were caught (O) in the test period ======')

@@ -29,6 +29,7 @@ _SYSLOG_LINE = re.compile(r'^([A-Z][a-z]{2}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+(\S+
 _COMPONENT = re.compile(r'^([^\s\[:]+)(?:\[\d+\])?:\s?(.*)$')
 _IP_PATTERN = r'((?<=[^A-Za-z0-9])|^)(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})((?=[^A-Za-z0-9])|$)'
 _HEX_PATTERN = r'((?<=[^A-Za-z0-9])|^)(0x[a-fA-F0-9]+)((?=[^A-Za-z0-9])|$)'
+_SUDO_COMMAND_PATTERN = r'(?<=COMMAND=).*$'
 
 
 def parse_line(line, year=None):
@@ -72,6 +73,10 @@ class TemplateParser(object):
     depth is 5 (Drain3 default 4) because each message is prefixed with its
     component (e.g. 'sshd:'), which takes one level of the prefix tree. With 4,
     'Accepted password ...' and 'Failed password ...' end up in one template.
+
+    The sudo command line (after 'COMMAND=') is masked as one token. Drain3
+    splits templates by token count, so without it every command length makes
+    a new sudo template, and ordinary sudo use looks like an unseen event.
     """
 
     def __init__(self, sim_th=0.4, depth=5):
@@ -79,7 +84,8 @@ class TemplateParser(object):
         config.drain_sim_th = sim_th
         config.drain_depth = depth
         config.masking_instructions = [MaskingInstruction(_IP_PATTERN, 'IP'),
-                                       MaskingInstruction(_HEX_PATTERN, 'HEX')]
+                                       MaskingInstruction(_HEX_PATTERN, 'HEX'),
+                                       MaskingInstruction(_SUDO_COMMAND_PATTERN, 'CMD')]
         self.miner = TemplateMiner(config=config)
 
     def parse(self, component, content):
