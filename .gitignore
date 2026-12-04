@@ -60,3 +60,6 @@ target/
 
 #Ipython Notebook
 .ipynb_checkpoints
+
+# journalizer model files (made from your own logs)
+*.pkl
