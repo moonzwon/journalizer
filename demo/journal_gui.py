@@ -23,15 +23,16 @@ import subprocess
 import threading
 import time
 import tkinter as tk
-from datetime import datetime
+from datetime import datetime, timedelta
 from tkinter import font as tkfont
 
 from journal_watch import Watcher, load_topic, new_topic, topic_url, push
 
 JOURNALCTL = ['journalctl', '-f', '-n', '0', '-o', 'short-iso', 'SYSLOG_FACILITY=4', 'SYSLOG_FACILITY=10']
 BG, PANEL, DIM, GREEN, TEXT, RED, MARK = '#050805', '#0c1a10', '#2f7a45', '#39ff6a', '#b8ffcc', '#ff4b4b', '#1f4a2c'
+ORANGE = '#ffa733'  # our own actions (push settings): not security events
 GRACE = 5         # seconds to wait for late lines after a minute ends
-BEATS = 40        # minutes shown on the pulse line
+BEATS = 40        # beats shown on the pulse line (one per minute, plus push events)
 MAX_LINES = 1000  # lines kept in the minute list
 
 
@@ -91,6 +92,7 @@ class JournalizerApp(object):
         self.root, self.args = root, args
         self.watcher, self.process, self.lines = None, None, queue.Queue()
         self.last_line, self.beats, self.selected, self.count = 0.0, [], None, 0
+        self.tick_minute, self.last_judged = None, None  # for the flat beats of minutes without logs
         self.notify = shutil.which('notify-send') is not None
         self.push_on = load_topic() is not None
 
@@ -130,6 +132,7 @@ class JournalizerApp(object):
         push_label = tk.Label(header, text='push', bg=BG, fg=DIM, font=mono_font(11), cursor='hand2')
         push_label.pack(side='right')
         push_label.bind('<Button-1>', lambda event: self.push_setup())
+        FlatButton(header, 'check now', self.check_now, size=10).pack(side='right', padx=(0, 16))
         self.status = tk.Label(header, text='', bg=BG, fg=DIM, font=mono_font(11), anchor='w')
         self.status.pack(side='left', fill='x', expand=True, padx=12)
 
@@ -148,6 +151,7 @@ class JournalizerApp(object):
         self.listing.tag_config('alert', foreground=RED, lmargin2=indent)
         self.listing.tag_config('detail', foreground=DIM, lmargin1=indent, lmargin2=indent * 2)
         self.listing.tag_config('info', foreground=DIM)
+        self.listing.tag_config('event', foreground=ORANGE)
         self.listing.tag_config('selected', background=MARK)
 
     # ---------- ON / OFF ----------
@@ -203,6 +207,8 @@ class JournalizerApp(object):
         if on and load_topic() is None:
             self.push_setup()
             return False
+        if on != self.push_on:
+            self.log_event('push on' if on else 'push off')
         self.push_on = on
         topic = load_topic()
         if self.watcher:
@@ -234,6 +240,7 @@ class JournalizerApp(object):
         def send_test():
             push(topic_url(topic[0]), 'journalizer: test', 'Phone push works. Alerts will come here.')
             result.config(text='test sent at {}'.format(time.strftime('%H:%M:%S')), fg=GREEN)
+            self.log_event('test notification sent')
 
         def renew():
             """ Replace a topic that others may have seen, e.g. in a screenshot """
@@ -245,6 +252,7 @@ class JournalizerApp(object):
             if self.watcher and self.push_on:
                 self.watcher.push_url = topic_url(topic[0])
             result.config(text='new topic saved: subscribe to it in the app', fg=GREEN)
+            self.log_event('new topic saved')  # the topic itself is not written: it is a secret
 
         def done():
             self.switch.set(self.set_push(True))
@@ -278,18 +286,40 @@ class JournalizerApp(object):
         # Judge the open minute when it is over and no line came for a second (like select() in the terminal)
         if time.monotonic() - self.last_line > 1 and self.watcher.is_due(GRACE):
             self.watcher.judge()
+        self.tick()
         self.show_live()
         self.root.after(200, self.poll)
 
-    def show_live(self):
-        """ Show that the watcher is alive: a blinking LIVE mark, the open minute and a beating dot """
-        blink = int(time.monotonic() * 2) % 2 == 0
+    def tick(self):
+        """ Once a minute (after GRACE): a minute without any log gets a flat beat, so the pulse keeps moving """
+        now = datetime.now()
+        minute = now.replace(second=0, microsecond=0)
+        if self.tick_minute is None:
+            self.tick_minute = minute
+        if minute > self.tick_minute and now.second >= GRACE:
+            previous = minute - timedelta(minutes=1)
+            if self.last_judged != previous and self.watcher.start != previous:
+                self.add_beat({'kind': 'empty'}, [])
+            self.tick_minute = minute
+
+    def check_now(self):
+        """ Judge the open minute right away (for tests and demos), instead of waiting for its end """
+        if self.watcher is None or self.process is None:
+            return
         if self.watcher.start is None:
-            state = 'listening, no new logs'
+            self.write('{}  check now: no logs yet in this minute\n'.format(time.strftime('%m-%d %H:%M')), 'info')
         else:
-            left = (self.watcher.start + self.watcher.window - datetime.now()).total_seconds() + GRACE
-            state = '{} : {} logs, check in {}s'.format(self.watcher.start.strftime('%H:%M'),
-                                                        len(self.watcher.events), max(0, int(left)))
+            self.watcher.judge()
+
+    def show_live(self):
+        """ Show that the watcher is alive: a blinking LIVE mark, a countdown to the next check, a beating dot """
+        blink = int(time.monotonic() * 2) % 2 == 0
+        now = datetime.now()
+        check = now.replace(second=0, microsecond=0) + timedelta(seconds=GRACE)
+        if check <= now:
+            check += timedelta(minutes=1)
+        logs = len(self.watcher.events) if self.watcher.start else 0
+        state = 'next check in {:>2}s  |  this minute: {} logs'.format(int((check - now).total_seconds()), logs)
         self.status.config(text='{} LIVE   {}'.format('●' if blink else '○', state), fg=GREEN)
         self.pulse.delete('live')
         if self.process:
@@ -299,27 +329,43 @@ class JournalizerApp(object):
 
     # ---------- showing results ----------
     def on_result(self, result):
+        """ A judged minute from the Watcher: list lines, alert bar, and one beat """
+        self.last_judged = result['start']
         stamp = result['start'].strftime('%m-%d %H:%M')
-        self.count += 1
-        result['mark'] = mark = 'minute{}'.format(self.count)
-        self.listing.mark_set(mark, 'end-1c')
-        self.listing.mark_gravity(mark, 'left')
         if result['alarm']:
-            self.write('{}  {:>4} logs  ALERT  {}\n'.format(stamp, result['num_logs'], result['headline']), 'alert')
-            for count, template, is_new in result['top']:
-                self.write('{:>4} x {}{}\n'.format(count, template, '  (new)' if is_new else ''), 'detail')
+            result['kind'] = 'alarm'
+            lines = [('{}  {:>4} logs  ALERT  {}\n'.format(stamp, result['num_logs'], result['headline']), 'alert')]
+            lines += [('{:>4} x {}{}\n'.format(count, template, '  (new)' if is_new else ''), 'detail')
+                      for count, template, is_new in result['top']]
             self.alert_bar.config(text='! {}  {}'.format(stamp, result['headline']), bg=RED, fg=BG)
             self.root.after(6000, lambda: self.alert_bar.config(bg=PANEL, fg=RED))
             self.root.bell()
         else:
-            self.write('{}  {:>4} logs  ok\n'.format(stamp, result['num_logs']))
-        result['end_mark'] = 'end' + mark
-        self.listing.mark_set(result['end_mark'], 'end-1c')
-        self.listing.mark_gravity(result['end_mark'], 'left')
-        self.beats.append(result)
-        if len(self.beats) > BEATS:  # the oldest minute leaves the pulse line
+            result['kind'] = 'ok'
+            lines = [('{}  {:>4} logs  ok\n'.format(stamp, result['num_logs']), None)]
+        self.add_beat(result, lines)
+
+    def log_event(self, text):
+        """ Push settings are our own actions, not security events: shown in orange """
+        if self.watcher is not None:
+            self.add_beat({'kind': 'event'}, [('{}  PUSH   {}\n'.format(time.strftime('%m-%d %H:%M'), text), 'event')])
+
+    def add_beat(self, beat, lines):
+        """ Write the lines of one beat between two marks (to find them on click) and draw it on the pulse """
+        if lines:
+            self.count += 1
+            beat['mark'], beat['end_mark'] = 'beat{}'.format(self.count), 'end{}'.format(self.count)
+            self.listing.mark_set(beat['mark'], 'end-1c')
+            self.listing.mark_gravity(beat['mark'], 'left')
+            for text, tag in lines:
+                self.write(text, tag)
+            self.listing.mark_set(beat['end_mark'], 'end-1c')
+            self.listing.mark_gravity(beat['end_mark'], 'left')
+        self.beats.append(beat)
+        if len(self.beats) > BEATS:  # the oldest beat leaves the pulse line
             old = self.beats.pop(0)
-            self.listing.mark_unset(old['mark'], old['end_mark'])
+            if 'mark' in old:
+                self.listing.mark_unset(old['mark'], old['end_mark'])
         self.draw_pulse()
 
     def write(self, text, tag=None):
@@ -330,38 +376,47 @@ class JournalizerApp(object):
         self.listing.see('end')
         self.listing.config(state='disabled')
 
-    def select(self, result):
-        """ Clicked beat: highlight its minute in the list """
-        self.selected = result
+    def select(self, beat):
+        """ Clicked beat: highlight its lines in the list. Clicking it again removes the highlight """
         self.listing.tag_remove('selected', '1.0', 'end')
-        self.listing.tag_add('selected', result['mark'], result['end_mark'])
-        self.listing.see(result['mark'])
+        if beat is self.selected:
+            self.selected = None
+        else:
+            self.selected = beat
+            self.listing.tag_add('selected', beat['mark'], beat['end_mark'])
+            self.listing.see(beat['mark'])
         self.draw_pulse()
 
     def draw_pulse(self):
-        """ One heartbeat per judged minute: the height grows with log(SPE / threshold). Click one to find it """
+        """ One beat per minute: the height grows with log(SPE / threshold), flat when there was no log,
+        orange for push events. Click a beat to find its lines in the list """
         canvas = self.pulse
         canvas.delete('beat')
         width, height = canvas.winfo_width(), canvas.winfo_height()
         base = height * 0.62
         step = (width - 24) / float(BEATS)
         left = width - 24 - step * len(self.beats)
+        clickable = [(i, beat) for i, beat in enumerate(self.beats) if beat['kind'] != 'empty']
         # Filled slots first (an empty rectangle is not clickable inside), then the lines on top
-        for i, result in enumerate(self.beats):
+        for i, beat in clickable:
             x = left + step * i
             slot = canvas.create_rectangle(x, 0, x + step, height, outline='', tags='beat',
-                                           fill=MARK if result is self.selected else BG)
-            canvas.tag_bind(slot, '<Button-1>', lambda event, r=result: self.select(r))
+                                           fill=MARK if beat is self.selected else BG)
+            canvas.tag_bind(slot, '<Button-1>', lambda event, b=beat: self.select(b))
         canvas.create_line(0, base, width, base, fill=DIM, width=2, tags='beat')
-        for i, result in enumerate(self.beats):
+        for i, beat in clickable:
             x = left + step * i
-            level = math.log10(1 + result['spe'] / result['threshold']) / 3.0  # 1000 x threshold = full height
+            if beat['kind'] == 'event':
+                level, color = 0.3, ORANGE
+            else:
+                level = math.log10(1 + beat['spe'] / beat['threshold']) / 3.0  # 1000 x threshold = full height
+                color = RED if beat['kind'] == 'alarm' else GREEN
             peak = base - max(0.08, min(level, 1.0)) * height * 0.55
             line = canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55,
                                       peak, x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,
-                                      fill=RED if result['alarm'] else GREEN, width=2, joinstyle='miter', tags='beat')
-            canvas.tag_bind(line, '<Button-1>', lambda event, r=result: self.select(r))
-        canvas.config(cursor='hand2' if self.beats else '')
+                                      fill=color, width=2, joinstyle='miter', tags='beat')
+            canvas.tag_bind(line, '<Button-1>', lambda event, b=beat: self.select(b))
+        canvas.config(cursor='hand2' if clickable else '')
         canvas.tag_raise('live')
 
 
