@@ -10,8 +10,9 @@
         journalctl -f -n 0 -o short-iso SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 \
             | python journal_watch.py watch --model journal_model.pkl
 
-    3. Phone push (optional): install the ntfy app, subscribe to a hard-to-guess topic, then
-        export JOURNALIZER_NTFY=<your-topic>     # the topic works like a password
+    3. Phone push (optional): install the ntfy app and subscribe to a hard-to-guess topic.
+       The topic works like a password. It is read from $JOURNALIZER_NTFY or ~/.journalizer_ntfy
+       (the window, journal_gui.py, makes this file when you turn push on).
         ... | python journal_watch.py watch --push
 
     The model file is a pickle: only load model files you made yourself.
@@ -25,6 +26,7 @@ import html
 import io
 import os
 import pickle
+import secrets
 import select
 import subprocess
 import threading
@@ -38,10 +40,50 @@ from loglizer.models import PCA
 from loglizer import journal, preprocessing
 
 
+TOPIC_FILE = os.path.expanduser('~/.journalizer_ntfy')
+
+
 def quiet(func, *args, **kwargs):
     """ Run a loglizer function without its summary prints """
     with contextlib.redirect_stdout(io.StringIO()):
         return func(*args, **kwargs)
+
+
+def load_topic():
+    """ The ntfy topic from $JOURNALIZER_NTFY or ~/.journalizer_ntfy, or None """
+    topic = os.environ.get('JOURNALIZER_NTFY')
+    if not topic and os.path.exists(TOPIC_FILE):
+        with open(TOPIC_FILE) as f:
+            topic = f.read().strip()
+    return topic or None
+
+
+def new_topic():
+    """ Make a random topic and save it so that only you can read it (mode 600) """
+    topic = 'jz-' + secrets.token_urlsafe(16)
+    fd = os.open(TOPIC_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        f.write(topic + '\n')
+    os.chmod(TOPIC_FILE, 0o600)  # also when the file was already there
+    return topic
+
+
+def topic_url(topic):
+    return topic if '://' in topic else 'https://ntfy.sh/' + topic  # a full URL for your own server
+
+
+def push(url, title, body):
+    """ Publish to an ntfy topic with one HTTP POST (the server sends it to the phone).
+    It runs in a thread so that a slow network does not stop the watching. """
+    request = urllib.request.Request(url, data=body.encode('utf-8'),
+                                     headers={'Title': title, 'Priority': 'high', 'Tags': 'warning'})
+
+    def post():
+        try:
+            urllib.request.urlopen(request, timeout=5).close()
+        except OSError as error:  # no network etc.: keep watching
+            print('push failed: {}'.format(error), file=sys.stderr)
+    threading.Thread(target=post).start()
 
 
 def train(args):
@@ -133,7 +175,7 @@ class Watcher(object):
             if self.notify:
                 self.send_notification(title, body)
             if self.push_url:
-                self.send_push(title, body)
+                push(self.push_url, title, body)
 
     def print_result(self, result):
         """ Print one line per window (plus details for an alarm) """
@@ -156,19 +198,6 @@ class Watcher(object):
             print('notify-send not found, desktop notification is off', file=sys.stderr)
             self.notify = False
 
-    def send_push(self, title, body):
-        """ Publish to an ntfy topic with one HTTP POST (the server sends it to the phone).
-        It runs in a thread so that a slow network does not stop the watching. """
-        request = urllib.request.Request(self.push_url, data=body.encode('utf-8'),
-                                         headers={'Title': title, 'Priority': 'high', 'Tags': 'warning'})
-
-        def post():
-            try:
-                urllib.request.urlopen(request, timeout=5).close()
-            except OSError as error:  # no network etc.: keep watching
-                print('push failed: {}'.format(error), file=sys.stderr)
-        threading.Thread(target=post).start()
-
 
 def watch(args):
     with open(args.model, 'rb') as f:
@@ -177,9 +206,9 @@ def watch(args):
     print('SPE threshold: {:.1f}'.format(saved['model'].threshold))
     push_url = None
     if args.push:
-        topic = os.environ.get('JOURNALIZER_NTFY')
-        assert topic, 'Set the ntfy topic first: export JOURNALIZER_NTFY=<your-topic>'
-        push_url = topic if '://' in topic else 'https://ntfy.sh/' + topic  # a full URL for your own server
+        topic = load_topic()
+        assert topic, 'No ntfy topic: turn push on in the window once, or export JOURNALIZER_NTFY=<your-topic>'
+        push_url = topic_url(topic)
         print('Phone push: on')
     print(flush=True)
     watcher = Watcher(saved, quiet_ok=args.quiet, notify=args.notify, push_url=push_url)
@@ -218,7 +247,7 @@ if __name__ == '__main__':
     p.add_argument('--model', default='journal_model.pkl')
     p.add_argument('--quiet', action='store_true', help='print alarms only')
     p.add_argument('--notify', action='store_true', help='also show a desktop notification (notify-send)')
-    p.add_argument('--push', action='store_true', help='also push to the phone via ntfy (topic in $JOURNALIZER_NTFY)')
+    p.add_argument('--push', action='store_true', help='also push to the phone via ntfy (topic in $JOURNALIZER_NTFY or ~/.journalizer_ntfy)')
     p.add_argument('--grace', type=int, default=5, help='seconds to wait for late lines after a minute ends')
     args = parser.parse_args()
     try:
