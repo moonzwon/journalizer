@@ -17,6 +17,7 @@ import sys
 sys.path.append('../')
 import argparse
 import contextlib
+import html
 import io
 import os
 import pickle
@@ -108,13 +109,17 @@ class Watcher(object):
                 print('    new: {}'.format(templates[event]))
             sys.stdout.flush()
             if self.notify:
-                self.send_notification(spe, templates[Counter(self.events).most_common(1)[0][0]])
+                # An unseen template says more than the most common one (e.g. 'FAILED SU' vs screen lock)
+                event = new[0] if new else Counter(self.events).most_common(1)[0][0]
+                self.send_notification(spe, templates[event])
         self.start, self.events = None, []
 
     def send_notification(self, spe, template):
+        # The notification body is read as markup, so '<IP>' would vanish without escaping
+        body = html.escape('{} (SPE {:.0f})'.format(template, spe))
         try:
             subprocess.run(['notify-send', '-u', 'critical', 'journalizer: anomaly at {}'.format(
-                            self.start.strftime('%H:%M')), '{} (SPE {:.0f})'.format(template, spe)])
+                            self.start.strftime('%H:%M')), body])
         except FileNotFoundError:
             print('notify-send not found, desktop notification is off', file=sys.stderr)
             self.notify = False
