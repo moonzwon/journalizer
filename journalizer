@@ -2,7 +2,9 @@
 # Journalizer in one command (activate the environment first: conda activate journalizer)
 #   ./journalizer           open the window
 #   ./journalizer watch     watch in this terminal, with desktop and phone alerts
-#   ./journalizer retrain   learn the normal security logs again (e.g. after a system update)
+#   ./journalizer retrain       learn the normal security logs again (e.g. after a system update),
+#                               leaving out the minutes that were alerts, so an attack is not learned as normal
+#   ./journalizer retrain all   also learn the alert minutes (when those alerts were your own actions)
 # The first run learns from the security logs saved so far.
 
 cd "$(dirname "$0")/demo" || exit 1
@@ -13,10 +15,12 @@ security_logs() { journalctl -o short-iso SYSLOG_FACILITY=4 SYSLOG_FACILITY=10 "
 
 [ "$1" = retrain ] && rm -f journal_model.pkl
 if [ ! -f journal_model.pkl ]; then
-    echo 'Learning your normal security logs (first run)...'
+    echo 'Learning your normal security logs...'
     mkdir -p ../data
     security_logs > ../data/train_auth.log || exit 1
-    python journal_watch.py train ../data/train_auth.log || exit 1
+    skip=(--skip-alerts ~/.journalizer_alerts.log)
+    [ "$2" = all ] && skip=()
+    python journal_watch.py train ../data/train_auth.log "${skip[@]}" || exit 1
 fi
 
 push=''
