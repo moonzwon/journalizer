@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 ''' Journalizer window: press ON to watch the security logs and see every minute.
 
-    Train the model first (see journal_watch.py), then on the Ubuntu desktop:
-        python journal_gui.py
-    Phone push is on when $JOURNALIZER_NTFY is set (see journal_watch.py).
+    Easiest start (trains the model on the first run):  ./journalizer
+    Or train first (see journal_watch.py), then:         python journal_gui.py
+
+    Phone push: turn the push switch on. The first time, a small window makes a topic
+    and tells you how to subscribe to it in the ntfy app.
 
     --command replaces journalctl, e.g. to replay a saved log slowly:
         python journal_gui.py --command 'while read l; do echo "$l"; sleep 0.05; done < my.log'
@@ -14,7 +16,6 @@ import sys
 sys.path.append('../')
 import argparse
 import math
-import os
 import pickle
 import queue
 import shutil
@@ -22,12 +23,13 @@ import subprocess
 import threading
 import time
 import tkinter as tk
+from datetime import datetime
 from tkinter import font as tkfont
 
-from journal_watch import Watcher
+from journal_watch import Watcher, load_topic, new_topic, topic_url, push
 
 JOURNALCTL = ['journalctl', '-f', '-n', '0', '-o', 'short-iso', 'SYSLOG_FACILITY=4', 'SYSLOG_FACILITY=10']
-BG, PANEL, DIM, GREEN, TEXT, RED = '#050805', '#0c1a10', '#2f7a45', '#39ff6a', '#b8ffcc', '#ff4b4b'
+BG, PANEL, DIM, GREEN, TEXT, RED, MARK = '#050805', '#0c1a10', '#2f7a45', '#39ff6a', '#b8ffcc', '#ff4b4b', '#1f4a2c'
 GRACE = 5         # seconds to wait for late lines after a minute ends
 BEATS = 40        # minutes shown on the pulse line
 MAX_LINES = 1000  # lines kept in the minute list
@@ -58,12 +60,29 @@ def draw_logo(canvas, x, y, size, color):
 class FlatButton(tk.Label):
     """ A label used as a button, because tk.Button ignores colors on some systems """
 
-    def __init__(self, master, text, command, size=14):
-        super().__init__(master, text=text, bg=PANEL, fg=GREEN, font=mono_font(size, 'bold'), padx=18, pady=6,
+    def __init__(self, master, text, command, size=14, bg=PANEL):
+        super().__init__(master, text=text, bg=bg, fg=GREEN, font=mono_font(size, 'bold'), padx=18, pady=6,
                          highlightthickness=2, highlightbackground=GREEN, cursor='hand2')
         self.bind('<Button-1>', lambda event: command())
         self.bind('<Enter>', lambda event: self.config(bg=DIM))
-        self.bind('<Leave>', lambda event: self.config(bg=PANEL))
+        self.bind('<Leave>', lambda event: self.config(bg=bg))
+
+
+class Switch(tk.Canvas):
+    """ A small on/off switch. command(new_state) returns the state that was really set """
+
+    def __init__(self, master, command):
+        super().__init__(master, width=46, height=24, bg=BG, highlightthickness=0, cursor='hand2')
+        self.command, self.on = command, False
+        self.bind('<Button-1>', lambda event: self.set(self.command(not self.on)))
+        self.set(False)
+
+    def set(self, on):
+        self.on = on
+        self.delete('all')
+        self.create_rectangle(2, 2, 44, 22, outline=GREEN if on else DIM, width=2, fill=MARK if on else BG)
+        x = 26 if on else 6
+        self.create_rectangle(x, 6, x + 14, 18, outline='', fill=GREEN if on else DIM)
 
 
 class JournalizerApp(object):
@@ -71,15 +90,14 @@ class JournalizerApp(object):
     def __init__(self, root, args):
         self.root, self.args = root, args
         self.watcher, self.process, self.lines = None, None, queue.Queue()
-        self.last_line, self.beats = 0.0, []
+        self.last_line, self.beats, self.selected, self.count = 0.0, [], None, 0
         self.notify = shutil.which('notify-send') is not None
-        topic = os.environ.get('JOURNALIZER_NTFY')
-        self.push_url = (topic if '://' in topic else 'https://ntfy.sh/' + topic) if topic else None
+        self.push_on = load_topic() is not None
 
         root.title('Journalizer')
         root.configure(bg=BG)
-        root.geometry('760x540')
-        root.minsize(560, 400)
+        root.geometry('860x600')
+        root.minsize(620, 440)
         root.protocol('WM_DELETE_WINDOW', self.close)
         self.show_start()
 
@@ -88,40 +106,48 @@ class JournalizerApp(object):
         """ First screen: the big logo and the ON button """
         self.start_frame = tk.Frame(self.root, bg=BG)
         self.start_frame.pack(expand=True)
-        logo = tk.Canvas(self.start_frame, width=520, height=150, bg=BG, highlightthickness=0)
+        logo = tk.Canvas(self.start_frame, width=720, height=210, bg=BG, highlightthickness=0)
         logo.pack()
-        right = draw_logo(logo, 0, 105, 44, GREEN)
-        logo.move('all', (520 - right) / 2, 0)
-        FlatButton(self.start_frame, 'ON', self.turn_on, size=22).pack(pady=24)
+        right = draw_logo(logo, 0, 145, 64, GREEN)
+        logo.move('all', (720 - right) / 2, 0)
+        FlatButton(self.start_frame, 'ON', self.turn_on, size=24).pack(pady=24)
         self.start_message = tk.Label(self.start_frame, text='', bg=BG, fg=RED, font=mono_font(11))
         self.start_message.pack()
 
     def show_monitor(self):
-        """ Second screen: small logo and OFF button, pulse line, minute list, alert bar """
+        """ Second screen: header, pulse line, minute list and alert bar """
         self.start_frame.destroy()
         header = tk.Frame(self.root, bg=BG)
         header.pack(fill='x', padx=14, pady=(10, 0))
-        logo = tk.Canvas(header, width=220, height=48, bg=BG, highlightthickness=0)
+        logo = tk.Canvas(header, width=230, height=50, bg=BG, highlightthickness=0)
         logo.pack(side='left')
-        draw_logo(logo, 4, 36, 20, GREEN)
+        draw_logo(logo, 4, 38, 21, GREEN)
         self.button = FlatButton(header, 'OFF', self.toggle)
         self.button.pack(side='right')
-        self.status = tk.Label(header, text='', bg=BG, fg=DIM, font=mono_font(11))
-        self.status.pack(side='right', padx=12)
+        self.switch = Switch(header, self.set_push)
+        self.switch.pack(side='right', padx=(4, 16))
+        self.switch.set(self.push_on)
+        push_label = tk.Label(header, text='push', bg=BG, fg=DIM, font=mono_font(11), cursor='hand2')
+        push_label.pack(side='right')
+        push_label.bind('<Button-1>', lambda event: self.push_setup())
+        self.status = tk.Label(header, text='', bg=BG, fg=DIM, font=mono_font(11), anchor='w')
+        self.status.pack(side='left', fill='x', expand=True, padx=12)
 
-        self.pulse = tk.Canvas(self.root, height=90, bg=BG, highlightthickness=1, highlightbackground=PANEL)
+        self.pulse = tk.Canvas(self.root, height=96, bg=BG, highlightthickness=1, highlightbackground=PANEL)
         self.pulse.pack(fill='x', padx=14, pady=8)
         self.pulse.bind('<Configure>', lambda event: self.draw_pulse())
 
-        self.listing = tk.Text(self.root, bg=BG, fg=TEXT, font=mono_font(11), bd=0, highlightthickness=0,
-                               wrap='none', state='disabled', cursor='arrow')
-        self.listing.pack(fill='both', expand=True, padx=14)
-        self.listing.tag_config('alert', foreground=RED)
-        self.listing.tag_config('detail', foreground=DIM)
-
+        # Pack the alert bar before the list, otherwise the expanding list takes all the space
         self.alert_bar = tk.Label(self.root, text='no alerts', anchor='w', bg=PANEL, fg=DIM,
                                   font=mono_font(12, 'bold'), padx=12, pady=8)
         self.alert_bar.pack(fill='x', side='bottom')
+        indent = tkfont.Font(font=mono_font(11)).measure(' ' * 12)
+        self.listing = tk.Text(self.root, bg=BG, fg=TEXT, font=mono_font(11), bd=0, highlightthickness=0,
+                               wrap='word', state='disabled', cursor='arrow')
+        self.listing.pack(fill='both', expand=True, padx=14)
+        self.listing.tag_config('alert', foreground=RED, lmargin2=indent)
+        self.listing.tag_config('detail', foreground=DIM, lmargin1=indent, lmargin2=indent * 2)
+        self.listing.tag_config('selected', background=MARK)
 
     # ---------- ON / OFF ----------
     def turn_on(self):
@@ -129,10 +155,12 @@ class JournalizerApp(object):
             with open(self.args.model, 'rb') as f:
                 saved = pickle.load(f)
         except OSError:
-            self.start_message.config(text='model not found: {}\nrun "python journal_watch.py train <log>" first'
+            self.start_message.config(text='model not found: {}\nrun ./journalizer (it trains on the first run)'
                                       .format(self.args.model))
             return
-        self.watcher = Watcher(saved, notify=self.notify, push_url=self.push_url, on_result=self.on_result)
+        topic = load_topic()
+        self.watcher = Watcher(saved, notify=self.notify, on_result=self.on_result,
+                               push_url=topic_url(topic) if self.push_on and topic else None)
         self.show_monitor()
         self.start()
 
@@ -150,8 +178,6 @@ class JournalizerApp(object):
         threading.Thread(target=self.read_lines, args=(self.process,), daemon=True).start()
         self.last_line = time.monotonic()
         self.button.config(text='OFF')
-        self.status.config(text='watching security logs  |  push {}'.format('on' if self.push_url else 'off'),
-                           fg=GREEN)
         self.write('-- ON  {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'detail')
         self.poll()
 
@@ -163,11 +189,56 @@ class JournalizerApp(object):
         self.button.config(text='ON')
         self.status.config(text='stopped', fg=DIM)
         self.write('-- OFF {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'detail')
+        self.draw_pulse()
 
     def close(self):
         if self.process:
             self.process.terminate()
         self.root.destroy()
+
+    # ---------- phone push ----------
+    def set_push(self, on):
+        """ Called by the switch. Turning on without a topic opens the setup window first """
+        if on and load_topic() is None:
+            self.push_setup()
+            return False
+        self.push_on = on
+        topic = load_topic()
+        if self.watcher:
+            self.watcher.push_url = topic_url(topic) if on and topic else None
+        return on
+
+    def push_setup(self):
+        """ A small window that makes a topic and tells how to subscribe to it in the ntfy app """
+        topic = load_topic() or new_topic()
+        window = tk.Toplevel(self.root, bg=BG, padx=24, pady=18)
+        window.title('Phone push setup')
+        window.transient(self.root)
+        steps = ('1. Install the "ntfy" app on your phone (App Store / Google Play).\n'
+                 '2. In the app, tap "+" and type this topic:')
+        tk.Label(window, text=steps, bg=BG, fg=TEXT, font=mono_font(11), justify='left').pack(anchor='w')
+        entry = tk.Entry(window, font=mono_font(15, 'bold'), fg=GREEN, bg=PANEL, readonlybackground=PANEL,
+                         relief='flat', justify='center', width=len(topic) + 2)
+        entry.insert(0, topic)
+        entry.config(state='readonly')
+        entry.pack(pady=12, ipady=6)
+        tk.Label(window, text='3. Press "Send test". A notification should come to your phone.\n'
+                              'Keep the topic secret: anyone who knows it can read your alerts.',
+                 bg=BG, fg=TEXT, font=mono_font(11), justify='left').pack(anchor='w')
+        result = tk.Label(window, text='', bg=BG, fg=DIM, font=mono_font(11))
+        result.pack(pady=(8, 0))
+        buttons = tk.Frame(window, bg=BG)
+        buttons.pack(pady=(10, 0))
+
+        def send_test():
+            push(topic_url(topic), 'journalizer: test', 'Phone push works. Alerts will come here.')
+            result.config(text='test sent at {}'.format(time.strftime('%H:%M:%S')), fg=GREEN)
+
+        def done():
+            self.switch.set(self.set_push(True))
+            window.destroy()
+        FlatButton(buttons, 'Send test', send_test, size=11, bg=BG).pack(side='left', padx=6)
+        FlatButton(buttons, 'Done', done, size=11, bg=BG).pack(side='left', padx=6)
 
     # ---------- reading logs ----------
     def read_lines(self, process):
@@ -177,7 +248,7 @@ class JournalizerApp(object):
         self.lines.put((process, None))
 
     def poll(self):
-        """ Runs every 0.2 s in the window thread: feed new lines, judge a finished minute """
+        """ Runs every 0.2 s in the window thread: feed new lines, judge a finished minute, animate """
         if not self.process:
             return
         while not self.lines.empty():
@@ -194,22 +265,48 @@ class JournalizerApp(object):
         # Judge the open minute when it is over and no line came for a second (like select() in the terminal)
         if time.monotonic() - self.last_line > 1 and self.watcher.is_due(GRACE):
             self.watcher.judge()
+        self.show_live()
         self.root.after(200, self.poll)
+
+    def show_live(self):
+        """ Show that the watcher is alive: a blinking LIVE mark, the open minute and a beating dot """
+        blink = int(time.monotonic() * 2) % 2 == 0
+        if self.watcher.start is None:
+            state = 'listening, no new logs'
+        else:
+            left = (self.watcher.start + self.watcher.window - datetime.now()).total_seconds() + GRACE
+            state = '{} : {} logs, check in {}s'.format(self.watcher.start.strftime('%H:%M'),
+                                                        len(self.watcher.events), max(0, int(left)))
+        self.status.config(text='{} LIVE   {}'.format('●' if blink else '○', state), fg=GREEN)
+        self.pulse.delete('live')
+        if self.process:
+            x, base = self.pulse.winfo_width() - 10, self.pulse.winfo_height() * 0.62
+            r = 3 + 2 * abs(math.sin(time.monotonic() * math.pi))  # beats about once a second
+            self.pulse.create_oval(x - r, base - r, x + r, base + r, fill=GREEN, outline='', tags='live')
 
     # ---------- showing results ----------
     def on_result(self, result):
         stamp = result['start'].strftime('%m-%d %H:%M')
+        self.count += 1
+        result['mark'] = mark = 'minute{}'.format(self.count)
+        self.listing.mark_set(mark, 'end-1c')
+        self.listing.mark_gravity(mark, 'left')
         if result['alarm']:
             self.write('{}  {:>4} logs  ALERT  {}\n'.format(stamp, result['num_logs'], result['headline']), 'alert')
             for count, template, is_new in result['top']:
-                self.write('            {:>4} x {}{}\n'.format(count, template, '  (new)' if is_new else ''),
-                           'detail')
+                self.write('{:>4} x {}{}\n'.format(count, template, '  (new)' if is_new else ''), 'detail')
             self.alert_bar.config(text='! {}  {}'.format(stamp, result['headline']), bg=RED, fg=BG)
             self.root.after(6000, lambda: self.alert_bar.config(bg=PANEL, fg=RED))
             self.root.bell()
         else:
             self.write('{}  {:>4} logs  ok\n'.format(stamp, result['num_logs']))
-        self.beats = (self.beats + [result])[-BEATS:]
+        result['end_mark'] = 'end' + mark
+        self.listing.mark_set(result['end_mark'], 'end-1c')
+        self.listing.mark_gravity(result['end_mark'], 'left')
+        self.beats.append(result)
+        if len(self.beats) > BEATS:  # the oldest minute leaves the pulse line
+            old = self.beats.pop(0)
+            self.listing.mark_unset(old['mark'], old['end_mark'])
         self.draw_pulse()
 
     def write(self, text, tag=None):
@@ -220,23 +317,39 @@ class JournalizerApp(object):
         self.listing.see('end')
         self.listing.config(state='disabled')
 
+    def select(self, result):
+        """ Clicked beat: highlight its minute in the list """
+        self.selected = result
+        self.listing.tag_remove('selected', '1.0', 'end')
+        self.listing.tag_add('selected', result['mark'], result['end_mark'])
+        self.listing.see(result['mark'])
+        self.draw_pulse()
+
     def draw_pulse(self):
-        """ One heartbeat per judged minute: the height grows with log(SPE / threshold) """
+        """ One heartbeat per judged minute: the height grows with log(SPE / threshold). Click one to find it """
         canvas = self.pulse
-        canvas.delete('all')
+        canvas.delete('beat')
         width, height = canvas.winfo_width(), canvas.winfo_height()
         base = height * 0.62
-        step = width / float(BEATS)
-        x = width - step * len(self.beats)
-        canvas.create_line(0, base, x, base, fill=DIM, width=2)
-        for result in self.beats:
+        step = (width - 24) / float(BEATS)
+        left = width - 24 - step * len(self.beats)
+        # Filled slots first (an empty rectangle is not clickable inside), then the lines on top
+        for i, result in enumerate(self.beats):
+            x = left + step * i
+            slot = canvas.create_rectangle(x, 0, x + step, height, outline='', tags='beat',
+                                           fill=MARK if result is self.selected else BG)
+            canvas.tag_bind(slot, '<Button-1>', lambda event, r=result: self.select(r))
+        canvas.create_line(0, base, width, base, fill=DIM, width=2, tags='beat')
+        for i, result in enumerate(self.beats):
+            x = left + step * i
             level = math.log10(1 + result['spe'] / result['threshold']) / 3.0  # 1000 x threshold = full height
             peak = base - max(0.08, min(level, 1.0)) * height * 0.55
-            color = RED if result['alarm'] else GREEN
-            canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55, peak,
-                               x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,
-                               fill=color, width=2, joinstyle='miter')
-            x += step
+            line = canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55,
+                                      peak, x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,
+                                      fill=RED if result['alarm'] else GREEN, width=2, joinstyle='miter', tags='beat')
+            canvas.tag_bind(line, '<Button-1>', lambda event, r=result: self.select(r))
+        canvas.config(cursor='hand2' if self.beats else '')
+        canvas.tag_raise('live')
 
 
 if __name__ == '__main__':
