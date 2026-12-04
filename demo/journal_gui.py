@@ -186,8 +186,12 @@ class JournalizerApp(object):
                                       .format(self.args.model))
             return
         topic = load_topic()
-        self.watcher = Watcher(saved, notify=self.notify, on_result=self.on_result,
-                               push_url=topic_url(topic) if self.push_on and topic else None)
+        try:
+            self.watcher = Watcher(saved, notify=self.notify, on_result=self.on_result,
+                                   push_url=topic_url(topic) if self.push_on and topic else None)
+        except ValueError as error:  # a model file from an older version
+            self.start_message.config(text=str(error))
+            return
         self.show_monitor()
         self.start()
 
@@ -387,7 +391,8 @@ class JournalizerApp(object):
         stamp = result['start'].strftime('%m-%d %H:%M')
         if result['alarm']:
             result['kind'] = 'alarm'
-            lines = [('{}  {:>4} logs  ALERT  {}\n'.format(stamp, result['num_logs'], result['headline']), 'alert')]
+            lines = [('{}  {:>4} logs  ALERT ({})  {}\n'.format(stamp, result['num_logs'], result['reason'],
+                                                                 result['headline']), 'alert')]
             lines += [('{:>4} x {}{}\n'.format(count, template, '  (new)' if is_new else ''), 'detail')
                       for count, template, is_new in result['top']]
             self.alert_bar.config(text='! {}  {}'.format(stamp, result['headline']), bg=RED, fg=BG)
@@ -456,7 +461,7 @@ class JournalizerApp(object):
 
     def draw_pulse(self):
         """ One beat per minute: the height grows with log(SPE / threshold), flat when there was no log,
-        orange for push events. Click a beat to find its lines in the list """
+        at least half height for an alarm (a new log can alarm with a small SPE), orange for push events. Click a beat to find its lines in the list """
         canvas = self.pulse
         canvas.delete('beat')
         width, height = canvas.winfo_width(), canvas.winfo_height()
@@ -484,7 +489,10 @@ class JournalizerApp(object):
                 level, color = 0.3, ORANGE
             else:
                 level = math.log10(1 + beat['spe'] / beat['threshold']) / 3.0  # 1000 x threshold = full height
-                color = RED if beat['kind'] == 'alarm' else GREEN
+                if beat['kind'] == 'alarm':
+                    level, color = max(level, 0.5), RED
+                else:
+                    color = GREEN
             peak = base - max(0.08, min(level, 1.0)) * height * 0.55
             canvas.create_line(x, base, x + step * 0.35, base, x + step * 0.45, base + 6, x + step * 0.55,
                                peak, x + step * 0.65, base + 4, x + step * 0.75, base, x + step, base,

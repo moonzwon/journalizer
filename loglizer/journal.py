@@ -16,6 +16,7 @@ Authors:
 """
 
 import re
+from collections import Counter
 from datetime import datetime
 
 import numpy as np
@@ -161,3 +162,51 @@ def load_journal(log_file, window_size=60, step_size=None, parser=None, year=Non
     print('Windows: {} windows of {}s (step {}s), {} empty {}\n'.format(
           len(window_df), window_size, step_size, num_empty, 'dropped' if drop_empty else 'kept'))
     return x_data, window_df, struct_log
+
+
+class TemplateCounter(object):
+    """ Turn windows into vectors for PCA, and find templates never seen in training
+
+    journalizer judges a window in two parts:
+        new templates  : any template not seen in training is reported (new_templates)
+        known templates: PCA on their counts (fit_transform / transform)
+
+    Differences from preprocessing.FeatureExtractor(term_weighting='tf-idf', oov=True):
+        - Unseen templates are not mixed into the vector. Its oov column is all zero in
+          training, so its idf becomes ln(N / 1e-8), about 25, and one unseen template adds
+          about 600 to the SPE whatever its count.
+        - Smoothed idf ln((N + 1) / (df + 1)) + 1. The plain idf is 0 for a template found
+          in every window, so a jump in such a common log (e.g. bots trying ssh every minute)
+          would not change the vector at all.
+    """
+
+    def __init__(self):
+        self.events = None
+        self.idf_vec = None
+        self.mean_vec = None
+
+    def counts(self, x_seq):
+        """ Count matrix of the training templates, one row per window """
+        index = {event: i for i, event in enumerate(self.events)}
+        X = np.zeros((len(x_seq), len(self.events)))
+        for row, seq in enumerate(x_seq):
+            for event, count in Counter(seq).items():
+                if event in index:
+                    X[row, index[event]] = count
+        return X
+
+    def fit_transform(self, x_seq):
+        self.events = sorted({event for seq in x_seq for event in seq})
+        X = self.counts(x_seq)
+        df_vec = np.sum(X > 0, axis=0)
+        self.idf_vec = np.log((len(X) + 1) / (df_vec + 1)) + 1
+        X = X * self.idf_vec
+        self.mean_vec = X.mean(axis=0)
+        return X - self.mean_vec
+
+    def transform(self, x_seq):
+        return self.counts(x_seq) * self.idf_vec - self.mean_vec
+
+    def new_templates(self, seq):
+        """ Sorted EventIds in seq that were not seen in training """
+        return sorted(set(seq) - set(self.events))
