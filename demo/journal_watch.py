@@ -27,6 +27,7 @@ import os
 import pickle
 import select
 import subprocess
+import threading
 import urllib.request
 from collections import Counter
 from datetime import datetime, timedelta
@@ -65,9 +66,13 @@ def train(args):
 
 
 class Watcher(object):
-    """ Collect parsed log lines into windows and judge each finished window """
+    """ Collect parsed log lines into windows and judge each finished window
 
-    def __init__(self, saved, quiet_ok=False, notify=False, push_url=None, top=3):
+    Each judged window is passed to on_result as a dict (default: print it), so the
+    terminal and the GUI (journal_gui.py) share the same detection code.
+    """
+
+    def __init__(self, saved, quiet_ok=False, notify=False, push_url=None, top=3, on_result=None):
         self.parser = saved['parser']
         self.extractor = saved['extractor']
         self.model = saved['model']
@@ -77,7 +82,12 @@ class Watcher(object):
         self.notify = notify
         self.push_url = push_url
         self.top = top
+        self.on_result = on_result or self.print_result
         self.start, self.events = None, []
+
+    def is_due(self, grace):
+        """ True when the open window ended more than grace seconds ago (no new line came) """
+        return self.start is not None and datetime.now() >= self.start + self.window + timedelta(seconds=grace)
 
     def add(self, line):
         parsed = journal.parse_line(line)
@@ -94,7 +104,7 @@ class Watcher(object):
         self.events.append(event)
 
     def judge(self):
-        """ Judge the open window and print one line (plus details for an alarm) """
+        """ Judge the open window, report it and send the alerts """
         if self.start is None:
             return
         x_seq = np.empty(1, dtype=object)
@@ -102,28 +112,41 @@ class Watcher(object):
         x = quiet(self.extractor.transform, x_seq)[0]
         residual = np.dot(self.model.proj_C, x)
         spe = np.dot(residual, residual)
-        alarm = spe > self.model.threshold
-        if alarm or not self.quiet_ok:
-            print('{}  {:>4} logs  SPE {:>10.1f}  {}'.format(self.start.strftime('%Y-%m-%d %H:%M'),
-                  len(self.events), spe, 'ALERT' if alarm else 'ok'), flush=True)
-        if alarm:
-            templates = self.parser.templates()
-            new = sorted(set(self.events) - self.seen)
-            for event, count in Counter(self.events).most_common(self.top):
-                print('    {:>4} x {}{}'.format(count, templates[event], '  (new)' if event in new else ''))
-            for event in new[:self.top]:
-                print('    new: {}'.format(templates[event]))
-            sys.stdout.flush()
-            if self.notify or self.push_url:
-                # An unseen template says more than the most common one (e.g. 'FAILED SU' vs screen lock)
-                event = new[0] if new else Counter(self.events).most_common(1)[0][0]
-                title = 'journalizer: anomaly at {}'.format(self.start.strftime('%H:%M'))
-                body = '{} (SPE {:.0f})'.format(templates[event], spe)
-                if self.notify:
-                    self.send_notification(title, body)
-                if self.push_url:
-                    self.send_push(title, body)
+        templates = self.parser.templates()
+        new = sorted(set(self.events) - self.seen)
+        common = Counter(self.events).most_common(self.top)
+        result = {
+            'start': self.start, 'num_logs': len(self.events), 'spe': spe,
+            'threshold': self.model.threshold, 'alarm': spe > self.model.threshold,
+            'top': [(count, templates[event], event in new) for event, count in common],
+            'new': [templates[event] for event in new],
+            # An unseen template says more than the most common one (e.g. 'FAILED SU' vs screen lock)
+            'headline': templates[new[0] if new else common[0][0]],
+        }
         self.start, self.events = None, []
+        self.on_result(result)
+        if result['alarm']:
+            # Log times are in the server's time zone, which can differ from the phone's
+            title = 'journalizer: anomaly at {} {}'.format(result['start'].strftime('%H:%M'),
+                                                           datetime.now().astimezone().tzname())
+            body = '{} (SPE {:.0f})'.format(result['headline'], spe)
+            if self.notify:
+                self.send_notification(title, body)
+            if self.push_url:
+                self.send_push(title, body)
+
+    def print_result(self, result):
+        """ Print one line per window (plus details for an alarm) """
+        if not result['alarm'] and self.quiet_ok:
+            return
+        print('{}  {:>4} logs  SPE {:>10.1f}  {}'.format(result['start'].strftime('%Y-%m-%d %H:%M'),
+              result['num_logs'], result['spe'], 'ALERT' if result['alarm'] else 'ok'))
+        if result['alarm']:
+            for count, template, is_new in result['top']:
+                print('    {:>4} x {}{}'.format(count, template, '  (new)' if is_new else ''))
+            for template in result['new'][:self.top]:
+                print('    new: {}'.format(template))
+        sys.stdout.flush()
 
     def send_notification(self, title, body):
         # The notification body is read as markup, so '<IP>' would vanish without escaping
@@ -134,13 +157,17 @@ class Watcher(object):
             self.notify = False
 
     def send_push(self, title, body):
-        """ Publish to an ntfy topic with one HTTP POST (the server sends it to the phone) """
+        """ Publish to an ntfy topic with one HTTP POST (the server sends it to the phone).
+        It runs in a thread so that a slow network does not stop the watching. """
         request = urllib.request.Request(self.push_url, data=body.encode('utf-8'),
                                          headers={'Title': title, 'Priority': 'high', 'Tags': 'warning'})
-        try:
-            urllib.request.urlopen(request, timeout=5).close()
-        except OSError as error:  # no network etc.: keep watching
-            print('push failed: {}'.format(error), file=sys.stderr)
+
+        def post():
+            try:
+                urllib.request.urlopen(request, timeout=5).close()
+            except OSError as error:  # no network etc.: keep watching
+                print('push failed: {}'.format(error), file=sys.stderr)
+        threading.Thread(target=post).start()
 
 
 def watch(args):
@@ -163,7 +190,7 @@ def watch(args):
     while True:
         ready, _, _ = select.select([fd], [], [], 1.0)
         if not ready:
-            if watcher.start and datetime.now() >= watcher.start + watcher.window + timedelta(seconds=args.grace):
+            if watcher.is_due(args.grace):
                 watcher.judge()
             continue
         chunk = os.read(fd, 65536)
