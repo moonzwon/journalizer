@@ -139,6 +139,23 @@ Trained on the logs before November 1 and scored the 157 minutes after it. The l
 
 **Live test (Dec 4, VM, previous version):** with journalizer watching, 4 kinds of anomalies were created (brute force, login after failures, account creation, su failures). Each was reported about 5 seconds after its minute ended, and the phone push arrived. The minutes with logs in between were all judged ok (a minute without logs is not judged).
 
+**Long live test (Dec 5, VM, current version):** with every setting already fixed, journalizer watched with phone push on for about 5 hours while nobody was at home. A script made 7 anomalies of different strengths, 30 minutes apart. The model was not retrained.
+
+| Attack | Alert | Reason |
+|---|---|---|
+| 3 ssh logins as unknown users | O | unusual counts |
+| 30 of them | O | new log, unusual counts |
+| 10 wrong passwords, then a login | O | new log, unusual counts |
+| 1 unknown-user login per minute for 10 minutes | **X** | each minute looked normal |
+| Account created and deleted | O | new log |
+| 10 ssh logins as unknown users | O | unusual counts |
+| 3 wrong passwords | O | new log, unusual counts |
+
+- 6 of 7 were caught, with a phone alert from the judgment of the minute after the attack. The miss is the slow attack listed in the limitations.
+- Account creation was caught only by the new-log rule, and 3 or 10 attempts only by the count PCA: both checks were needed.
+- No false alarms, but the VM was mostly idle, so only 6 normal minutes had logs to judge.
+- Memory was about 175 MB at the start and about 160 MB after 5 hours; average CPU 0.6%.
+
 To score your own logs, prepare a log file and a labels CSV (`start,end,type,source,note`):
 
 ```bash
@@ -150,7 +167,8 @@ cd demo && python journal_evaluate.py ../my_auth.log labels.csv --split 2026-11-
 
 - Tested with one VM, one user and 11 labeled events. Only 9 of the 157 scored minutes are anomalies, so one false alarm changes the F1 a lot. The logs and labels are personal records and are not in this repository.
 - A server open to the internet (with constant ssh attempts from bots) was not tested. There, failed logins are always frequent and the learned "normal" is different, so it needs its own test.
-- A single login with a stolen password, or a slow attack with one try per minute, looks like normal use and can be missed.
+- A single login with a stolen password looks like normal use and can be missed.
+- A slow attack with one try per minute is missed (confirmed in the Dec 5 test).
 - New log messages after a system update can cause false alarms (`./journalizer retrain`).
 - Linux only. macOS and Windows use different log systems.
 
