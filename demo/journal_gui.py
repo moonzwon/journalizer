@@ -16,6 +16,7 @@ import sys
 sys.path.append('../')
 import argparse
 import math
+import os
 import pickle
 import queue
 import shutil
@@ -26,7 +27,7 @@ import tkinter as tk
 from datetime import datetime, timedelta
 from tkinter import font as tkfont
 
-from journal_watch import Watcher, load_topic, new_topic, topic_url, push, record
+from journal_watch import Watcher, load_topic, new_topic, topic_url, push, record, RECORD_FILE
 
 JOURNALCTL = ['journalctl', '-f', '-n', '0', '-o', 'short-iso', 'SYSLOG_FACILITY=4', 'SYSLOG_FACILITY=10']
 BG, PANEL, DIM, GREEN, TEXT, RED, MARK = '#050805', '#0c1a10', '#2f7a45', '#39ff6a', '#b8ffcc', '#ff4b4b', '#1f4a2c'
@@ -220,7 +221,9 @@ class JournalizerApp(object):
         self.watcher.start, self.watcher.events = None, []  # the unfinished minute is not judged
         self.button.config(text='ON')
         self.status.config(text='stopped', fg=DIM)
-        self.write('-- OFF {} --\n'.format(time.strftime('%Y-%m-%d %H:%M:%S')), 'info')
+        # Tell where the alerts are kept: this list is lost when the window closes, the record file is not
+        self.write('-- OFF {} --  alerts are saved in {}\n'.format(
+            time.strftime('%Y-%m-%d %H:%M:%S'), RECORD_FILE.replace(os.path.expanduser('~'), '~', 1)), 'info')
         self.draw_pulse()
 
     def close(self):
