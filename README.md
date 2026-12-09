@@ -58,7 +58,7 @@ conda activate journalizer
 
 | Control | What it does |
 |---|---|
-| ON / OFF | Start and stop watching |
+| ON / OFF | Start and stop watching. When stopped, the list shows where the alerts are saved |
 | check now | Judge the logs of the current minute right away, without waiting for the minute to end (for tests and demos) |
 | push switch | Turn phone push on. The first time, a window makes a topic and shows how to subscribe to it |
 | Click a beat | Highlight the logs of that minute in the list (click again to clear) |
@@ -169,6 +169,7 @@ cd demo && python journal_evaluate.py ../my_auth.log labels.csv --split 2026-11-
 - A server open to the internet (with constant ssh attempts from bots) was not tested. There, failed logins are always frequent and the learned "normal" is different, so it needs its own test.
 - A single login with a stolen password looks like normal use and can be missed.
 - A slow attack with one try per minute is missed (confirmed in the Dec 5 test).
+- An alert tells only that something unusual happened, with one representative log line. What exactly happened and how to respond must be checked on the server itself.
 - New log messages after a system update can cause false alarms (`./journalizer retrain`).
 - Linux only. macOS and Windows use different log systems.
 
